@@ -497,7 +497,8 @@ export class Indexer {
   private segmentInfos(): SegmentInfo[] {
     const segments: SegmentInfo[] = [];
     for (const row of this.db.prepare('select path, docs, min_id, max_id, dict from segs order by min_id').all() as unknown as SegRow[]) {
-      const dead = (this.stmts.dead.all(row.path) as { id: number }[]).map(r => Number(r.id));
+      // (finding the obsolete members means a scan of the segment's members: skip it if there are none)
+      const dead = this.liveCount(row.path) === Number(row.docs) ? [] : (this.stmts.dead.all(row.path) as { id: number }[]).map(r => Number(r.id));
       segments.push({ path: row.path, docs: Number(row.docs), minId: Number(row.min_id), maxId: Number(row.max_id), dict: JSON.parse(row.dict), dead });
     }
     return segments;
