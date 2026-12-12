@@ -8,7 +8,7 @@ import zlib from 'node:zlib';
 import { ByteWriter } from '../bytes.ts';
 import { tokenize } from '../tokenizer.ts';
 import {
-  bigramTerm, bucketName, encodeDictEntry, encodePostings, encodeTsIndex, fieldTerm,
+  bigramTerm, bucketName, encodeDictEntry, encodePostings, encodeTsIndex, facetTerm,
   type ChunkRef, type DictEntry, type DocTuple, type SegmentInfo,
 } from '../format.ts';
 
@@ -89,10 +89,10 @@ export function writeSegment(root: string, docs: DocTuple[], opts: SegmentOption
     if (list[list.length - 1] !== id) list.push(id);
   };
   const tokens = docs.map(d => tokenize(d[2]));
-  for (const [i, [id, , , fields]] of docs.entries()) {
+  for (const [i, [id, , , facets]] of docs.entries()) {
     for (const t of tokens[i]) add(t, id);
-    for (const [field, values] of Object.entries(fields)) {
-      for (const v of values) add(fieldTerm(field, v), id);
+    for (const [facet, values] of Object.entries(facets)) {
+      for (const v of values) add(facetTerm(facet, v), id);
     }
   }
   const minDf = commonThreshold(docs.length, opts);

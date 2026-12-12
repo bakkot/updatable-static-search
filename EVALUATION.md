@@ -36,7 +36,7 @@ numbers are from `eval/` scripts (see the README for how to run them) on 2026-12
 
 ```
 manifest.json     0.02 MB      1 files, avg 22.4 KB
-fields           0.11 MB      1 files, avg 108.0 KB
+facets           0.11 MB      1 files, avg 108.0 KB
 documents       48.75 MB  16834 files, avg 2.8 KB
 postings        24.74 MB   1978 files, avg 12.2 KB
 dictionary       9.76 MB   1351 files, avg 7.1 KB
@@ -288,7 +288,7 @@ results. Every query gives identical results on both rooms:
   edited message is found by its new text.
 - The tokenizer is not FTS5's (letters and numbers, NFKD, diacritics stripped, lowercased); none of
   these queries differ because of it.
-- `test/search.test.ts` checks every query of a set (words, phrases, prefixes, punctuation, fields,
+- `test/search.test.ts` checks every query of a set (words, phrases, prefixes, punctuation, facets,
   dates), both orders, every page, against brute force, through 25 rounds of additions, edits,
   deletions, flushes and merges, with several block sizes; and that clients with stale manifests
   reload and resume.
@@ -301,20 +301,21 @@ unquoted `Array prototype at` is the three words in any order, as in the bot's c
 
 ## Changes after review
 
-An outside review (`review.md`) raised these; all were addressed except the first, by decision.
+An outside review (`review.md`) raised these; all were addressed except the first, by decision. (What
+are now called facets were called fields at the time.)
 
 - **Ordering.** Results are in id order, and ids follow arrival across batches, so a late arrival or
   an edit that changes a timestamp puts a message out of timestamp order. This is accepted: chat
   archives arrive in order, and edits keep their timestamp. The client sorts each page by timestamp,
   so such a message is out of order only across a page boundary. It's documented, and a test checks
   each page's order and that pagination returns every match exactly once in both orders.
-- **Field names.** The query parser accepted only letters in field names while the indexer allowed
+- **Facet names.** The query parser accepted only letters in facet names while the indexer allowed
   digits and `_`, so `user_id:bob` was searched as text. Both now use one grammar, and
   `after`/`before`/`during` are reserved.
-- **Stale aliases.** Field values and aliases were never removed, so after deleting the only message
+- **Stale aliases.** Facet values and aliases were never removed, so after deleting the only message
   by `bob`, `author:bob` matched nothing, where it should have fallen back to the prefix match
   `bobby`. Aliases are now counted per live document and published only while some document gives
-  them; an alias-only change counts as an edit. A field stays in the manifest (with an empty value
+  them; an alias-only change counts as an edit. A facet stays in the manifest (with an empty value
   list) after its last value goes, so that `author:bob` stays a filter and doesn't become a text
   search for "author bob".
 - **Phrases on incrementally built indexes.** Common words were the 1000 most frequent with at least

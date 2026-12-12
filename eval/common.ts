@@ -34,5 +34,5 @@ export function toDoc(row: Row): InputDoc {
   const payload: Payload = { n: row.sender, i: row.idx };
   if (row.thread != null) payload.t = row.thread;
   if (row.thread_role != null) payload.r = row.thread_role;
-  return { key: row.key, ts: row.ts, text: row.content, fields: { author: { value: row.senderId, aliases } }, payload };
+  return { key: row.key, ts: row.ts, text: row.content, facets: { author: { value: row.senderId, aliases } }, payload };
 }

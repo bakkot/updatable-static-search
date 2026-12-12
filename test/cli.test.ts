@@ -15,7 +15,7 @@ test('cli applies upserts and deletions, then publishes', async () => {
   const out = path.join(dir, 'out');
   const input = path.join(dir, 'in.jsonl');
   fs.writeFileSync(input, [
-    { key: 'a', ts: 1, text: 'hello world', fields: { author: { value: '@x:example.org', aliases: ['x'] } }, payload: { n: 1 } },
+    { key: 'a', ts: 1, text: 'hello world', facets: { author: { value: '@x:example.org', aliases: ['x'] } }, payload: { n: 1 } },
     { key: 'b', ts: 2, text: 'hello there' },
     { delete: 'b' },
   ].map(x => JSON.stringify(x)).join('\n'));

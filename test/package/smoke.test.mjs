@@ -31,7 +31,7 @@ test('the built package builds an index, and both client builds search it, page 
         key: `$event-${i}`,
         ts: Date.UTC(2024, 0, 1 + i),
         text: `Array.prototype.at is stage ${i}`,
-        fields: { author: { value: '@bakkot:matrix.org', aliases: ['bakkot'] } },
+        facets: { author: { value: '@bakkot:matrix.org', aliases: ['bakkot'] } },
         payload: { url: `2024-01-${i + 1}` },
       });
     }

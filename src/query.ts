@@ -6,7 +6,7 @@
 //   "a phrase"    the tokens, consecutively
 //   word*         prefix search on the word's last token (at least MIN_PREFIX characters);
 //                 also "a phr"* for a phrase ending in a prefix
-//   field:value   a field filter (e.g. author:bakkot), for fields the index has; value may be "quoted"
+//   facet:value   a facet filter (e.g. author:bakkot), for facets the index has; value may be "quoted"
 //   after:DATE    on or after DATE; DATE is YYYY, YYYY-MM or YYYY-MM-DD (UTC)
 //   before:DATE   before DATE
 //   during:DATE   within DATE
@@ -18,10 +18,10 @@ export const MIN_PREFIX = 3;
 
 export class QueryError extends Error {}
 
-// Field names: lowercase ASCII letters, digits and underscores, starting with a letter. The date
-// operators can't be field names.
-export const FIELD_NAME_RE = /^[a-z][a-z0-9_]*$/;
-export const RESERVED_FIELD_NAMES: readonly string[] = ['after', 'before', 'during'];
+// Facet names: lowercase ASCII letters, digits and underscores, starting with a letter. The date
+// operators can't be facet names.
+export const FACET_NAME_RE = /^[a-z][a-z0-9_]*$/;
+export const RESERVED_FACET_NAMES: readonly string[] = ['after', 'before', 'during'];
 
 export interface Clause {
   token: string;
@@ -33,8 +33,8 @@ export interface Phrase {
   prefixLast: boolean;
 }
 
-export interface FieldFilter {
-  field: string;
+export interface FacetFilter {
+  facet: string;
   value: string;
 }
 
@@ -43,7 +43,7 @@ export interface ParsedQuery {
   clauses: Clause[];
   // multi-token sequences, checked against document text
   phrases: Phrase[];
-  fields: FieldFilter[];
+  facets: FacetFilter[];
   // ts range: after <= ts < before
   after: number | null;
   before: number | null;
@@ -52,8 +52,8 @@ export interface ParsedQuery {
 const PART_RE = /([A-Za-z][A-Za-z0-9_]*):(?:"([^"]*)"?|(\S*))|"([^"]*)"?(\*?)|(\S+)/g;
 const DATE_RE = /^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?$/;
 
-export function parseQuery(input: string, fieldNames: readonly string[] = []): ParsedQuery {
-  const q: ParsedQuery = { clauses: [], phrases: [], fields: [], after: null, before: null };
+export function parseQuery(input: string, facetNames: readonly string[] = []): ParsedQuery {
+  const q: ParsedQuery = { clauses: [], phrases: [], facets: [], after: null, before: null };
   const seen = new Set<string>();
   const addClause = (token: string, prefix: boolean) => {
     const k = (prefix ? '*' : '=') + token;
@@ -84,9 +84,9 @@ export function parseQuery(input: string, fieldNames: readonly string[] = []): P
         if (lower === 'during') q.before = Math.min(q.before ?? Infinity, end);
         continue;
       }
-      if (fieldNames.includes(lower)) {
+      if (facetNames.includes(lower)) {
         if (value.trim() === '') throw new QueryError(`${lower}: needs a value`);
-        q.fields.push({ field: lower, value: value.trim() });
+        q.facets.push({ facet: lower, value: value.trim() });
         continue;
       }
       // not a filter: treat it as ordinary text
@@ -98,8 +98,8 @@ export function parseQuery(input: string, fieldNames: readonly string[] = []): P
       addText(prefix ? word.slice(0, -1) : word, prefix);
     }
   }
-  if (q.clauses.length === 0 && q.fields.length === 0) {
-    throw new QueryError('enter at least one word or field filter');
+  if (q.clauses.length === 0 && q.facets.length === 0) {
+    throw new QueryError('enter at least one word or facet filter');
   }
   return q;
 }
@@ -132,17 +132,17 @@ function hasSequence(tokens: string[], phrase: Phrase): boolean {
   return false;
 }
 
-// Whether a document matches. `fieldValues` gives the values each field filter resolved to.
+// Whether a document matches. `facetValues` gives the values each facet filter resolved to.
 export function matches(
   q: ParsedQuery,
-  doc: { ts: number; tokens: string[]; fields: Record<string, string[]> },
-  fieldValues: ReadonlyMap<FieldFilter, ReadonlySet<string>>,
+  doc: { ts: number; tokens: string[]; facets: Record<string, string[]> },
+  facetValues: ReadonlyMap<FacetFilter, ReadonlySet<string>>,
 ): boolean {
   if (q.after != null && doc.ts < q.after) return false;
   if (q.before != null && doc.ts >= q.before) return false;
-  for (const f of q.fields) {
-    const allowed = fieldValues.get(f);
-    if (allowed == null || !(doc.fields[f.field] ?? []).some(v => allowed.has(v))) return false;
+  for (const f of q.facets) {
+    const allowed = facetValues.get(f);
+    if (allowed == null || !(doc.facets[f.facet] ?? []).some(v => allowed.has(v))) return false;
   }
   for (const c of q.clauses) {
     if (c.prefix ? !doc.tokens.some(t => t.startsWith(c.token)) : !doc.tokens.includes(c.token)) return false;
@@ -150,9 +150,9 @@ export function matches(
   return q.phrases.every(p => hasSequence(doc.tokens, p));
 }
 
-// Resolves a field filter's value against the field's values and their aliases: values with an alias
+// Resolves a facet filter's value against the facet's values and their aliases: values with an alias
 // equal to it (ignoring case and a leading @), or failing that, values with an alias starting with it.
-export function resolveFieldValue(
+export function resolveFacetValue(
   values: readonly [string, string[]][],
   query: string,
 ): string[] {

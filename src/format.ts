@@ -5,7 +5,7 @@
 //   manifest.json          lists everything else
 //   recent.json            the recent segment: newest documents, and new versions of edited ones
 //                          (however old), unindexed; the client indexes them in memory
-//   fields/<name>.json     the values of a filterable field, with aliases, for resolving `author:…`
+//   facets/<name>.json     a facet's values, with aliases, for resolving `author:…`
 //   seg/<hash>/            an immutable indexed segment:
 //     t<n>.bin             dictionary blocks (the manifest has a separator for each block: a string
 //                          no greater than its first term, and greater than every term before it)
@@ -13,19 +13,19 @@
 //     d<bucket>.bin        document store: the segment's documents with id >> bucketBits == bucket (base 36)
 //     ts.bin               timestamp range of each group of 2^tsGroupBits ids, for date filters
 //
-// Besides words, segments index field values (fieldTerm) and bigrams of common words (bigramTerm):
+// Besides words, segments index facet values (facetTerm) and bigrams of common words (bigramTerm):
 // each segment picks its most frequent words, flags them in the dictionary, and indexes every adjacent
 // pair of them, so that phrases of common words don't have to be found by checking document text.
 //
 // Every .bin file is compressed with deflate-raw. Segment paths contain a hash of their contents, so
-// a published segment file never changes. The manifest, recent segment and field files change in
+// a published segment file never changes. The manifest, recent segment and facet files change in
 // place, so that git can delta-compress each version against the last (thin packs only find delta
-// bases at the same path); the manifest gives the recent segment's and field files' versions, which
+// bases at the same path); the manifest gives the recent segment's and facet files' versions, which
 // the client puts in their URLs (for caching) and checks against the version inside them.
 
 import { ByteReader, ByteWriter } from './bytes.ts';
 
-export const FORMAT = 1;
+export const FORMAT = 2;
 
 export interface Manifest {
   format: number;
@@ -37,7 +37,7 @@ export interface Manifest {
   // filters, which are checked exactly against documents
   tsGroupBits: number;
   recent: Versioned | null;
-  fields: Record<string, Versioned>;
+  facets: Record<string, Versioned>;
   segments: SegmentInfo[];
 }
 
@@ -64,17 +64,17 @@ export interface SegmentInfo {
 }
 
 // A document, as stored in the recent segment and document buckets.
-export type DocTuple = [id: number, ts: number, text: string, fields: Record<string, string[]>, payload: unknown];
+export type DocTuple = [id: number, ts: number, text: string, facets: Record<string, string[]>, payload: unknown];
 
-export interface FieldValues {
+export interface FacetValues {
   version: string;
   // [value, aliases]
   values: [string, string[]][];
 }
 
-// Fields are indexed as terms which can never collide with tokens (which contain no control characters).
-export function fieldTerm(field: string, value: string): string {
-  return `\u0001${field}\u0001${value}`;
+// Facets are indexed as terms which can never collide with tokens (which contain no control characters).
+export function facetTerm(facet: string, value: string): string {
+  return `\u0001${facet}\u0001${value}`;
 }
 
 // Never collides with a token or a prefix search for one.

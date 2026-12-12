@@ -109,7 +109,7 @@ async function main() {
     for (const q of QUERIES[room]) {
       const ow = engines.includes('ours') ? await benchOurs(chrome, server, room, q, true) : null;
       const oc = engines.includes('ours') ? await benchOurs(chrome, server, room, q, false) : null;
-      // the baseline has no field or date filters
+      // the baseline has no facet or date filters
       const plain = !/\b(author|after|before|during):/.test(q);
       const fw = engines.includes('fts5') && plain ? await benchFts5(chrome, server, room, q, true) : null;
       const fc = engines.includes('fts5') && plain ? await benchFts5(chrome, server, room, q, false) : null;

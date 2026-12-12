@@ -39,15 +39,15 @@ const groups = new Map<string, DocTuple[]>();
 for (const row of db.prepare('select id, ts, doc, seg from docs where doc is not null and seg is not null order by id').iterate()) {
   const g = bulk ? 'all' : (row.seg as string);
   if (!groups.has(g)) groups.set(g, []);
-  const [text, fields, payload] = JSON.parse(row.doc as string);
-  groups.get(g)!.push([Number(row.id), Number(row.ts), text, fields, payload]);
+  const [text, facets, payload] = JSON.parse(row.doc as string);
+  groups.get(g)!.push([Number(row.id), Number(row.ts), text, facets, payload]);
 }
 
 const out = path.join(OUT, 'layout');
 fs.rmSync(out, { recursive: true, force: true });
 fs.mkdirSync(out, { recursive: true });
 const manifest = JSON.parse(fs.readFileSync(path.join(site, 'manifest.json'), 'utf8')) as Manifest;
-for (const f of ['recent.json', ...Object.values(manifest.fields).map(f => f.path)]) {
+for (const f of ['recent.json', ...Object.values(manifest.facets).map(f => f.path)]) {
   if (fs.existsSync(path.join(site, f))) fs.cpSync(path.join(site, f), path.join(out, f));
 }
 const segments: SegmentInfo[] = [];

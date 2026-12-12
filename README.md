@@ -43,7 +43,7 @@ Using it involves three sets of files:
   its URL is what the client opens. Keep it between runs too, and don't put anything else in it:
   publishing removes files it no longer needs.
 
-Each publish rewrites a few small files in place (`manifest.json`, `recent.json`, `fields/`), and
+Each publish rewrites a few small files in place (`manifest.json`, `recent.json`, `facets/`), and
 sometimes adds and removes segment directories under `seg/`. To deploy, sync the whole directory,
 deletions included (e.g. commit with `git add -A` and push). If the upload isn't atomic, upload
 `manifest.json` last. Files under `seg/` never change, so they can be cached indefinitely.
@@ -62,7 +62,7 @@ try {
       ts: 1796740455565,           // ms since the epoch
       text: 'Array.prototype.at is stage 4',
       // searchable by `author:bakkot` (or `author:@bakkot:matrix.org`); optional
-      fields: { author: { value: '@bakkot:matrix.org', aliases: ['bakkot'] } },
+      facets: { author: { value: '@bakkot:matrix.org', aliases: ['bakkot'] } },
       // not searchable: anything JSON, returned with each result, for displaying it; optional
       payload: { url: '2026-12-01#L42' },
     },
@@ -74,11 +74,12 @@ try {
 }
 ```
 
-`fields` are for filtering: each field's values are indexed, so a query can say `author:bakkot`.
-A field can have several values, given as strings or as `{ value, aliases }`. A query matches a
-value by any of its aliases (an exact match if there is one, otherwise by prefix), so the value can be a stable id while people
-search by name. `payload` is for display: it isn't indexed or searched, just stored and handed back
-with each result (a link to the message, say). Both are returned with results.
+`facets` are for filtering: each facet's values are indexed, so a query can say `author:bakkot`.
+A facet can have several values, given as strings or as `{ value, aliases }`. A query matches a
+value by any of its aliases (an exact match if there is one, otherwise by prefix), so the value can
+be a stable id while people search by name. `payload` is for display: it isn't indexed or searched,
+just stored and handed back with each result (a link to the message, say). Both are returned with
+results.
 
 Call `upsert`/`delete`/`publish` as often as you like. Re-upserting an unchanged document **with the
 same key** is a no-op, and a publish that changes nothing rewrites nothing but the manifest's
@@ -109,9 +110,9 @@ document's place; date filters still use the real timestamps. The client sorts e
 timestamp, so this only shows across page boundaries. This suits sources which arrive in roughly
 chronological order, like a chat log; pagination returns every match exactly once either way.
 
-Field names are lowercase letters, digits and `_`, starting with a letter (`after`, `before` and
-`during` are reserved). A field's published values and aliases are those of live documents: an alias
-goes away when the last document giving it is edited or deleted. A field stays known once published,
+Facet names are lowercase letters, digits and `_`, starting with a letter (`after`, `before` and
+`during` are reserved). A facet's published values and aliases are those of live documents: an alias
+goes away when the last document giving it is edited or deleted. A facet stays known once published,
 even with no values left, so `author:bob` never turns into a text search.
 
 ### Searching
@@ -145,7 +146,7 @@ Query syntax:
 | `Array.prototype.at`, `don't` | a word that splits into several tokens is a phrase of them |
 | `"a phrase"` | the words in sequence |
 | `decorat*` | prefix (at least 3 characters); also `"a phr"*` |
-| `author:bakkot` | field filter; resolves partial and alternate names (aliases) to values |
+| `author:bakkot` | facet filter; resolves partial and alternate names (aliases) to values |
 | `after:2024-01`, `before:2024`, `during:2024-03-05` | date filters (UTC) |
 
 All parts must match. Tokens are runs of Unicode letters and numbers, lowercased, with diacritics
@@ -171,7 +172,7 @@ know (after an upgrade, update the client too).
     key: event.id ?? `${day}/${dayIdx}`,   // IRC lines have no id: day and position are stable
     ts,
     text: content.body,
-    fields: { author: { value: senderId, aliases: [shortName, senderName] } },
+    facets: { author: { value: senderId, aliases: [shortName, senderName] } },
     payload: { n: senderName, i: idx, t: thread, r: thread_role },
   }]);
   ```
@@ -189,10 +190,10 @@ know (after an upgrade, update the client too).
 ### Published layout
 
 ```
-manifest.json          lists the segments, the recent segment's and field files' versions
+manifest.json          lists the segments, the recent segment's and facet files' versions
 recent.json            the recent segment: the newest documents, and new versions of edited ones
                          however old, unindexed
-fields/author.json     field values and their aliases
+facets/author.json     facet values and their aliases
 seg/<hash>/            an immutable indexed segment:
   t<n>.bin               dictionary blocks
   p<n>.bin               posting packs
@@ -211,7 +212,7 @@ holds the term's document frequency and either its postings inline (if they fit 
 covers most terms) or a list of posting chunks with their id ranges and counts.
 
 **Postings.** Document ids, newest first, as varint gaps, in ~8 KB chunks. Chunks of several terms
-are packed into ~16 KB files. Field values (`author:…`) are terms too.
+are packed into ~16 KB files. Facet values (`author:…`) are terms too.
 
 **Bigrams of common words.** Each segment flags its 2000 most frequent words in the dictionary and
 indexes every adjacent pair of them as a term. Without this, a phrase of common words which is itself
@@ -225,13 +226,13 @@ documents, or 0.5% of them if that's fewer, so that a small segment covers rough
 a big one (otherwise a phrase can be cheap on a bulk-built index but expensive after a year of
 incremental updates).
 
-**Document store.** Per segment, documents (text, fields, payload, timestamp) bucketed by
+**Document store.** Per segment, documents (text, facets, payload, timestamp) bucketed by
 `id >> 6`, so the client finds a document's block from its id alone.
 
 ### Evaluating a query
 
 1. With the manifest, look up every term in every segment's dictionary, in parallel, along with the
-   recent segment (which the client indexes in memory) and anything else independent (field values
+   recent segment (which the client indexes in memory) and anything else independent (facet values
    for `author:`, timestamp indexes for date filters).
 2. Walk the ids in result order in windows. Each window is bounded by chunks of the "lead" clause
    (the one with fewest remaining postings), whose candidates are then exactly known. Chunks of other
@@ -267,7 +268,7 @@ LSM-style:
   quarter of a segment is obsolete, which rewrites it alone.
 
 The build state (`node:sqlite`) holds every document, which segment holds its live version, each
-segment's members, and field aliases with a count of the live documents giving each.
+segment's members, and facet aliases with a count of the live documents giving each.
 
 ## Code
 

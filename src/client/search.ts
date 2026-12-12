@@ -21,10 +21,10 @@
 
 import { ByteReader, decoder } from '../bytes.ts';
 import {
-  bigramTerm, bucketName, decodeDictBlock, decodePostings, decodeTsIndex, fieldTerm, FORMAT,
-  type DictEntry, type DocTuple, type FieldValues, type Manifest, type RecentSegment,
+  bigramTerm, bucketName, decodeDictBlock, decodePostings, decodeTsIndex, facetTerm, FORMAT,
+  type DictEntry, type DocTuple, type FacetValues, type Manifest, type RecentSegment,
 } from '../format.ts';
-import { matches, parseQuery, resolveFieldValue, QueryError, type FieldFilter, type ParsedQuery } from '../query.ts';
+import { matches, parseQuery, resolveFacetValue, QueryError, type FacetFilter, type ParsedQuery } from '../query.ts';
 import { tokenize } from '../tokenizer.ts';
 import { ByteLru } from './lru.ts';
 import { Fetcher, NotFoundError, type FetchFn, type FetchLogEntry } from './fetcher.ts';
@@ -58,7 +58,7 @@ export interface Result {
   /** Milliseconds since the epoch. */
   ts: number;
   text: string;
-  fields: Record<string, string[]>;
+  facets: Record<string, string[]>;
   payload: unknown;
 }
 
@@ -176,21 +176,21 @@ export class SearchIndex {
     this.recent.catch(() => {});
   }
 
-  /** The index's filterable fields (e.g. `author`). */
-  get fieldNames(): string[] {
-    return Object.keys(this.manifest.fields);
+  /** The index's facets (e.g. `author`), which queries can filter on. */
+  get facetNames(): string[] {
+    return Object.keys(this.manifest.facets);
   }
 
-  /** A field's values, with their aliases. */
-  async fieldValues(field: string): Promise<[string, string[]][]> {
-    const f = this.manifest.fields[field];
+  /** A facet's values, with their aliases. */
+  async facetValues(facet: string): Promise<[string, string[]][]> {
+    const f = this.manifest.facets[facet];
     if (f == null) return [];
-    return (await this.fetcher.versioned<FieldValues>(f.path, f.version)).values;
+    return (await this.fetcher.versioned<FacetValues>(f.path, f.version)).values;
   }
 
   /** Parses a query, throwing a QueryError if it's invalid. */
   parse(query: string): ParsedQuery {
-    return parseQuery(query, this.fieldNames);
+    return parseQuery(query, this.facetNames);
   }
 
   /**
@@ -329,11 +329,11 @@ export class SearchIndex {
 
   // ---- evaluation ----
 
-  // Each clause's posting lists, in every segment: a word, a prefix, a field filter (once its values
+  // Each clause's posting lists, in every segment: a word, a prefix, a facet filter (once its values
   // are resolved), or an adjacent pair of words in a phrase.
   private clauseLists(
     q: ParsedQuery, keyOf: (id: number) => number, newest: boolean,
-    fieldValues: Map<FieldFilter, Set<string>>, resolving: Promise<unknown>, signal: AbortSignal | undefined,
+    facetValues: Map<FacetFilter, Set<string>>, resolving: Promise<unknown>, signal: AbortSignal | undefined,
   ): Promise<ClauseLists>[] {
     const segs = this.segs;
     const listsFor = async (terms: string[], prefix: boolean): Promise<ClauseLists> => {
@@ -347,10 +347,10 @@ export class SearchIndex {
     };
     const out: Promise<ClauseLists>[] = [
       ...q.clauses.map(c => listsFor([c.token], c.prefix)),
-      ...q.fields.map(async f => {
+      ...q.facets.map(async f => {
         await resolving;
         signal?.throwIfAborted();
-        return listsFor([...fieldValues.get(f)!].map(v => fieldTerm(f.field, v)), false);
+        return listsFor([...facetValues.get(f)!].map(v => facetTerm(f.facet, v)), false);
       }),
     ];
     // adjacent pairs in phrases: in segments where both words are common, the pair's bigram postings
@@ -408,7 +408,7 @@ export class SearchIndex {
   // it has `limit`. Fetches documents a batch at a time, the batch sized by the acceptance rate so
   // far; returns the new acceptance rate.
   private async verify(
-    q: ParsedQuery, fieldValues: Map<FieldFilter, Set<string>>, candidates: Candidate[], keyOf: (key: number) => number,
+    q: ParsedQuery, facetValues: Map<FacetFilter, Set<string>>, candidates: Candidate[], keyOf: (key: number) => number,
     results: Result[], limit: number, acceptRate: number, stats: SearchStats, signal: AbortSignal | undefined,
   ): Promise<number> {
     let pos = 0;
@@ -438,13 +438,13 @@ export class SearchIndex {
           doc = (await p).get(keyOf(c.key)) ?? null;
           checked++;
           stats.candidatesChecked++;
-          if (doc == null || !matches(q, { ts: doc[1], tokens: tokenize(doc[2]), fields: doc[3] }, fieldValues)) {
+          if (doc == null || !matches(q, { ts: doc[1], tokens: tokenize(doc[2]), facets: doc[3] }, facetValues)) {
             stats.candidatesRejected++;
             continue;
           }
           accepted++;
         }
-        results.push({ id: doc[0], ts: doc[1], text: doc[2], fields: doc[3], payload: doc[4] });
+        results.push({ id: doc[0], ts: doc[1], text: doc[2], facets: doc[3], payload: doc[4] });
       }
       if (checked > 0) acceptRate = Math.max(0.02, accepted / checked);
     }
@@ -459,18 +459,18 @@ export class SearchIndex {
     const stats: SearchStats = { requests: 0, bytes: 0, ms: 0, candidatesChecked: 0, candidatesRejected: 0, manifestReloads: 0 };
 
     // everything which doesn't depend on postings, in parallel
-    const fieldValues = new Map<FieldFilter, Set<string>>();
-    const resolving = Promise.all(q.fields.map(async f => {
-      fieldValues.set(f, new Set(resolveFieldValue(await this.fieldValues(f.field), f.value)));
+    const facetValues = new Map<FacetFilter, Set<string>>();
+    const resolving = Promise.all(q.facets.map(async f => {
+      facetValues.set(f, new Set(resolveFacetValue(await this.facetValues(f.facet), f.value)));
     }));
     const [clauses, recentDocs, segBounds] = await Promise.all([
-      Promise.all(this.clauseLists(q, keyOf, newest, fieldValues, resolving, signal)), this.recent, this.dateBounds(q), resolving,
+      Promise.all(this.clauseLists(q, keyOf, newest, facetValues, resolving, signal)), this.recent, this.dateBounds(q), resolving,
     ]);
     signal?.throwIfAborted();
 
     const recentMatches: RecentCandidate[] = [];
     for (const d of recentDocs) {
-      if (matches(q, { ts: d.tuple[1], tokens: d.tokens, fields: d.tuple[3] }, fieldValues)) {
+      if (matches(q, { ts: d.tuple[1], tokens: d.tokens, facets: d.tuple[3] }, facetValues)) {
         recentMatches.push({ key: keyOf(d.tuple[0]), seg: null, doc: d.tuple });
       }
     }
@@ -527,7 +527,7 @@ export class SearchIndex {
       }
       let merged: Candidate[];
       [merged, recentPos] = mergeRecent(candidates, recentMatches, recentPos, lo);
-      acceptRate = await this.verify(q, fieldValues, merged, keyOf, results, limit, acceptRate, stats, signal);
+      acceptRate = await this.verify(q, facetValues, merged, keyOf, results, limit, acceptRate, stats, signal);
 
       if (lo === -Infinity) break;
       hi = lo;

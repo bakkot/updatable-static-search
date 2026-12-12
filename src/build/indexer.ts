@@ -22,12 +22,12 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 
 import { writeSegment, sha } from './segment.ts';
 import { DEFAULT_OPTIONS, definedOptions, validateIndexerOptions, type IndexerOptions } from './options.ts';
-import { FIELD_NAME_RE, RESERVED_FIELD_NAMES } from '../query.ts';
+import { FACET_NAME_RE, RESERVED_FACET_NAMES } from '../query.ts';
 import { FORMAT, type DocTuple, type Manifest, type SegmentInfo, type Versioned } from '../format.ts';
 
 export { DEFAULT_OPTIONS, OPTION_NAMES, parseOptionAssignments, validateIndexerOptions, type IndexerOptions } from './options.ts';
 
-export type FieldInput = string | { value: string; aliases?: string[] };
+export type FacetInput = string | { value: string; aliases?: string[] };
 
 export interface InputDoc {
   /**
@@ -41,12 +41,12 @@ export interface InputDoc {
   ts: number;
   text: string;
   /**
-   * Filterable fields: each value is indexed as a term (e.g. `author:<value>`), and its aliases are
-   * published so the client can resolve partial or alternate names to values. Field names are
+   * Facets, for filtering: each value is indexed as a term (e.g. `author:<value>`), and its aliases are
+   * published so the client can resolve partial or alternate names to values. Facet names are
    * lowercase letters, digits and `_`, starting with a letter; `after`, `before` and `during` are
    * reserved.
    */
-  fields?: Record<string, FieldInput | FieldInput[]>;
+  facets?: Record<string, FacetInput | FacetInput[]>;
   /** Anything JSON-serializable, returned with results. */
   payload?: unknown;
 }
@@ -94,9 +94,9 @@ function prepareStatements(db: DatabaseSync) {
     insert: s('insert into docs (id, key, ts, hash, doc, seg, aliases) values (?, ?, ?, ?, ?, null, ?)'),
     update: s('update docs set ts = ?, hash = ?, doc = ?, seg = null, aliases = ? where id = ?'),
     remove: s('update docs set hash = null, doc = null, seg = null, aliases = null where id = ?'),
-    aliasInc: s('insert into aliases (field, value, alias, n) values (?, ?, ?, 1) on conflict do update set n = n + 1 returning n'),
-    aliasDec: s('update aliases set n = n - 1 where field = ? and value = ? and alias = ? returning n'),
-    aliasDel: s('delete from aliases where field = ? and value = ? and alias = ?'),
+    aliasInc: s('insert into aliases (facet, value, alias, n) values (?, ?, ?, 1) on conflict do update set n = n + 1 returning n'),
+    aliasDec: s('update aliases set n = n - 1 where facet = ? and value = ? and alias = ? returning n'),
+    aliasDel: s('delete from aliases where facet = ? and value = ? and alias = ?'),
     liveCount: s('select count(*) as n from docs where seg = ?'),
     dead: s('select m.id from members m join docs d on d.id = m.id where m.seg = ? and (d.seg is null or d.seg != m.seg or d.doc is null) order by m.id'),
   };
@@ -107,7 +107,7 @@ function prepareStatements(db: DatabaseSync) {
  *
  * The state database and the output directory belong together: keep both between runs. The output
  * directory must be the index's own (publishing removes unreferenced entries in its `seg/` and
- * `fields/`), and the state database must not be inside it. Losing the output directory means
+ * `facets/`), and the state database must not be inside it. Losing the output directory means
  * restoring it (or deleting the state database too); losing the state database means rebuilding
  * from every source document. Call `close()` when done.
  */
@@ -135,8 +135,8 @@ export class Indexer {
         pragma synchronous = normal;
         create table if not exists meta (k text primary key, v text) without rowid;
         -- seg: the segment holding the live version, or null for the recent segment
-        -- doc: JSON [text, fields, payload], or null if deleted
-        -- aliases: JSON [field, value, alias][] of the live version (a value is its own alias), or null
+        -- doc: JSON [text, facets, payload], or null if deleted
+        -- aliases: JSON [facet, value, alias][] of the live version (a value is its own alias), or null
         create table if not exists docs (
           id integer primary key, key text unique, ts integer not null, hash text, doc text, seg text, aliases text
         );
@@ -147,11 +147,11 @@ export class Indexer {
         -- every id with a version in each segment, live or not
         create table if not exists members (seg text, id integer, primary key (seg, id)) without rowid;
         -- n: how many live documents give the alias
-        create table if not exists aliases (field text, value text, alias text, n integer not null, primary key (field, value, alias)) without rowid;
+        create table if not exists aliases (facet text, value text, alias text, n integer not null, primary key (facet, value, alias)) without rowid;
       `);
       const docCols = (this.db.prepare('pragma table_info(docs)').all() as { name: string }[]).map(c => c.name);
       const aliasCols = (this.db.prepare('pragma table_info(aliases)').all() as { name: string }[]).map(c => c.name);
-      if (!docCols.includes('aliases') || !aliasCols.includes('n')) {
+      if (!docCols.includes('aliases') || !aliasCols.includes('facet')) {
         throw new Error(`${statePath} was made by an older version of this library; rebuild it from the source documents`);
       }
       const stored = this.getMeta('options');
@@ -235,19 +235,19 @@ export class Indexer {
       let nextId = Number(this.getMeta('nextId') ?? 0);
       let aliasesChanged = false;
       for (const d of sorted) {
-        const fields: Record<string, string[]> = {};
+        const facets: Record<string, string[]> = {};
         const aliasSet = new Set<string>();
-        for (const [name, input] of Object.entries(d.fields ?? {})) {
-          if (!FIELD_NAME_RE.test(name) || RESERVED_FIELD_NAMES.includes(name)) throw new Error(`bad field name "${name}"`);
+        for (const [name, input] of Object.entries(d.facets ?? {})) {
+          if (!FACET_NAME_RE.test(name) || RESERVED_FACET_NAMES.includes(name)) throw new Error(`bad facet name "${name}"`);
           const list = Array.isArray(input) ? input : [input];
-          fields[name] = list.map(v => (typeof v === 'string' ? v : v.value));
+          facets[name] = list.map(v => (typeof v === 'string' ? v : v.value));
           for (const v of list) {
             const value = typeof v === 'string' ? v : v.value;
             aliasSet.add(JSON.stringify([name, value, value]));
             if (typeof v !== 'string') for (const a of v.aliases ?? []) aliasSet.add(JSON.stringify([name, value, a]));
           }
         }
-        const json = JSON.stringify([d.text, fields, d.payload ?? null]);
+        const json = JSON.stringify([d.text, facets, d.payload ?? null]);
         const aliases = `[${[...aliasSet].sort().join(',')}]`;
         const hash = sha(d.ts + '\0' + json + '\0' + aliases).slice(0, 16);
         const existing = d.key == null ? undefined : this.byKey(d.key);
@@ -266,7 +266,7 @@ export class Indexer {
         }
       }
       this.setMeta('nextId', String(nextId));
-      if (aliasesChanged) this.setMeta('fieldsDirty', '1');
+      if (aliasesChanged) this.setMeta('facetsDirty', '1');
     });
     return counts;
   }
@@ -284,7 +284,7 @@ export class Indexer {
           n++;
         }
       }
-      if (aliasesChanged) this.setMeta('fieldsDirty', '1');
+      if (aliasesChanged) this.setMeta('facetsDirty', '1');
     });
     return n;
   }
@@ -292,8 +292,8 @@ export class Indexer {
   private loadDocs(where: string, ...params: (string | number)[]): DocTuple[] {
     const out: DocTuple[] = [];
     for (const row of this.db.prepare(`select id, ts, doc from docs where doc is not null and (${where}) order by id`).iterate(...params)) {
-      const [text, fields, payload] = JSON.parse(row.doc as string);
-      out.push([Number(row.id), Number(row.ts), text, fields, payload]);
+      const [text, facets, payload] = JSON.parse(row.doc as string);
+      out.push([Number(row.id), Number(row.ts), text, facets, payload]);
     }
     return out;
   }
@@ -324,7 +324,7 @@ export class Indexer {
 
   /**
    * Writes the current state as a new version of the published index: flushes and merges segments
-   * as needed, writes the recent segment, field files and manifest (the manifest last, so a client
+   * as needed, writes the recent segment, facet files and manifest (the manifest last, so a client
    * never sees it before what it references), and removes files the manifest no longer references.
    * Throws, changing nothing, if a segment recorded in the state database is missing from the output
    * directory.
@@ -333,7 +333,7 @@ export class Indexer {
     this.checkSegmentsExist();
     const { flushed, merged, rewritten } = this.transaction(() => this.compact(opts));
     const recent = this.writeRecent();
-    const fields = this.writeFields();
+    const facets = this.writeFacets();
     const segments = this.segmentInfos();
     const manifest: Manifest = {
       format: FORMAT,
@@ -341,7 +341,7 @@ export class Indexer {
       bucketBits: this.opts.bucketBits,
       tsGroupBits: this.opts.tsGroupBits,
       recent,
-      fields,
+      facets,
       segments,
     };
     writeFileAtomic(path.join(this.out, 'manifest.json'), stringifyManifest(manifest));
@@ -425,29 +425,29 @@ export class Indexer {
     return recent;
   }
 
-  // Field values and aliases, rewritten when they've changed.
-  private writeFields(): Record<string, Versioned> {
-    const fields: Record<string, Versioned> = JSON.parse(this.getMeta('fields') ?? '{}');
-    if (this.getMeta('fieldsDirty') == null && Object.values(fields).every(f => fs.existsSync(path.join(this.out, f.path)))) return fields;
-    // a field stays published (perhaps with no values) once it has been, so that queries for it
-    // keep meaning a field filter
-    const byField = new Map<string, Map<string, string[]>>(Object.keys(fields).map(f => [f, new Map()]));
-    for (const row of this.db.prepare('select field, value, alias from aliases order by field, value, alias').iterate()) {
-      const f = row.field as string;
-      if (!byField.has(f)) byField.set(f, new Map());
-      const m = byField.get(f)!;
+  // Facet values and aliases, rewritten when they've changed.
+  private writeFacets(): Record<string, Versioned> {
+    const facets: Record<string, Versioned> = JSON.parse(this.getMeta('facets') ?? '{}');
+    if (this.getMeta('facetsDirty') == null && Object.values(facets).every(f => fs.existsSync(path.join(this.out, f.path)))) return facets;
+    // a facet stays published (perhaps with no values) once it has been, so that queries for it
+    // keep meaning a facet filter
+    const byFacet = new Map<string, Map<string, string[]>>(Object.keys(facets).map(f => [f, new Map()]));
+    for (const row of this.db.prepare('select facet, value, alias from aliases order by facet, value, alias').iterate()) {
+      const f = row.facet as string;
+      if (!byFacet.has(f)) byFacet.set(f, new Map());
+      const m = byFacet.get(f)!;
       if (!m.has(row.value as string)) m.set(row.value as string, []);
       if (row.alias !== row.value) m.get(row.value as string)!.push(row.alias as string);
     }
     const out: Record<string, Versioned> = {};
-    for (const [f, m] of byField) {
+    for (const [f, m] of byFacet) {
       const lines = [...m.entries()].map(v => JSON.stringify(v)).join(',\n');
       const version = sha(lines).slice(0, 16);
-      out[f] = { path: `fields/${f}.json`, version };
+      out[f] = { path: `facets/${f}.json`, version };
       writeFileAtomic(path.join(this.out, out[f].path), `{"version":"${version}","values":[${lines === '' ? '' : `\n${lines}\n`}]}\n`);
     }
-    this.setMeta('fields', JSON.stringify(out));
-    this.db.prepare(`delete from meta where k = 'fieldsDirty'`).run();
+    this.setMeta('facets', JSON.stringify(out));
+    this.db.prepare(`delete from meta where k = 'facetsDirty'`).run();
     return out;
   }
 
@@ -462,13 +462,13 @@ export class Indexer {
 
   // Removes published files which the manifest no longer references; returns their paths.
   private removeUnreferenced(manifest: Manifest): string[] {
-    const keep = new Set<string>([...manifest.segments.map(s => s.path), ...Object.values(manifest.fields).map(f => f.path)]);
+    const keep = new Set<string>([...manifest.segments.map(s => s.path), ...Object.values(manifest.facets).map(f => f.path)]);
     const removed: string[] = [];
     if (manifest.recent == null && fs.existsSync(path.join(this.out, 'recent.json'))) {
       fs.rmSync(path.join(this.out, 'recent.json'));
       removed.push('recent.json');
     }
-    for (const top of ['seg', 'fields']) {
+    for (const top of ['seg', 'facets']) {
       const d = path.join(this.out, top);
       if (!fs.existsSync(d)) continue;
       for (const name of fs.readdirSync(d)) {

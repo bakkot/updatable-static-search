@@ -9,13 +9,13 @@ import type { FetchFn } from '../src/client/fetcher.ts';
 import { fsFetch, tmpDir } from './helpers.ts';
 
 // An index with every kind of file: segments with posting packs (nothing inline), a recent segment,
-// a field, and timestamp indexes.
+// a facet, and timestamp indexes.
 function buildIndex(): string {
   const dir = tmpDir('client');
   const out = path.join(dir, 'out');
   const indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 100, inlineBytes: 0, bucketBits: 2 });
   const docs: InputDoc[] = [];
-  for (let i = 0; i < 150; i++) docs.push({ key: String(i), ts: i * 86400_000, text: `common word${i % 10}`, fields: { author: `a${i % 3}` } });
+  for (let i = 0; i < 150; i++) docs.push({ key: String(i), ts: i * 86400_000, text: `common word${i % 10}`, facets: { author: `a${i % 3}` } });
   indexer.upsert(docs.slice(0, 100));
   indexer.publish();
   indexer.upsert(docs.slice(100));
@@ -51,7 +51,7 @@ test('a search aborted while waiting for any kind of file rejects with the reaso
     ['word3', /\/d[0-9a-z]+\.bin$/], // documents
     ['word3', /recent\.json/], // recent segment
     ['common after:1970-02-01', /\/ts\.bin$/], // timestamp index
-    ['author:a1', /fields\/author\.json/], // field values
+    ['author:a1', /facets\/author\.json/], // facet values
   ];
   for (const [query, gate] of cases) {
     const g = gatedFetch(out, gate);
@@ -106,11 +106,11 @@ test('a client refuses an index in another format, before reading anything else'
   const inner = fsFetch(out);
   await assert.rejects(
     SearchIndex.open('mem:/', { fetch: (url, init) => (requested.push(url), inner(url, init)) }),
-    /format 99, but this client reads format 1/,
+    /format 99, but this client reads format 2/,
   );
   assert.deepEqual(requested, ['mem:/manifest.json']);
   // a client already open keeps working with what it has
   await assert.rejects(index.reload(), /format 99/);
-  assert.equal(index.manifest.format, 1);
+  assert.equal(index.manifest.format, 2);
   assert.equal((await index.search('word3')).results.length, 15);
 });

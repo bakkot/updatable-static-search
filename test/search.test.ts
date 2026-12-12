@@ -6,7 +6,7 @@ import zlib from 'node:zlib';
 
 import { Indexer, type InputDoc } from '../src/build/indexer.ts';
 import { SearchIndex, type SearchPage } from '../src/client/search.ts';
-import { matches, parseQuery, resolveFieldValue, type FieldFilter } from '../src/query.ts';
+import { matches, parseQuery, resolveFacetValue, type FacetFilter } from '../src/query.ts';
 import { tokenize } from '../src/tokenizer.ts';
 import { fsFetch, rng, tmpDir } from './helpers.ts';
 
@@ -46,7 +46,7 @@ for (const commonWords of [0, 5, 1000]) test(`search matches brute force through
   let ts = Date.UTC(2020, 0, 1);
   const makeDoc = (key: string, at: number): InputDoc => {
     const author = AUTHORS[Math.floor(r() * AUTHORS.length)];
-    return { key, ts: at, text: makeText(r), fields: { author: { value: `@${author}:example.org`, aliases: [author] } }, payload: { key } };
+    return { key, ts: at, text: makeText(r), facets: { author: { value: `@${author}:example.org`, aliases: [author] } }, payload: { key } };
   };
 
   let index: SearchIndex | null = null;
@@ -97,13 +97,13 @@ for (const commonWords of [0, 5, 1000]) test(`search matches brute force through
 
     const ids = new Map<string, number>();
     for (const row of indexer.db.prepare('select id, key from docs').iterate()) ids.set(String(row.key), Number(row.id));
-    const fieldValues: [string, string[]][] = AUTHORS.map(a => [`@${a}:example.org`, [a]]);
+    const facetValues: [string, string[]][] = AUTHORS.map(a => [`@${a}:example.org`, [a]]);
 
     for (const query of QUERIES) {
       const q = parseQuery(query, ['author']);
-      const fv = new Map<FieldFilter, Set<string>>(q.fields.map(f => [f, new Set(resolveFieldValue(fieldValues, f.value))]));
+      const fv = new Map<FacetFilter, Set<string>>(q.facets.map(f => [f, new Set(resolveFacetValue(facetValues, f.value))]));
       const expected = [...live.values()]
-        .filter(d => matches(q, { ts: d.ts, tokens: tokenize(d.text), fields: { author: [(d.fields!.author as { value: string }).value] } }, fv))
+        .filter(d => matches(q, { ts: d.ts, tokens: tokenize(d.text), facets: { author: [(d.facets!.author as { value: string }).value] } }, fv))
         .map(d => ids.get(d.key!)!)
         .sort((a, b) => a - b);
       for (const order of ['newest', 'oldest'] as const) {
@@ -217,24 +217,24 @@ test('a recent segment newer than the manifest makes the client reload the manif
   indexer.close();
 });
 
-test('field values and aliases follow the live documents', async () => {
+test('facet values and aliases follow the live documents', async () => {
   const dir = tmpDir('aliases');
   const out = path.join(dir, 'out');
   const indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 3 });
-  assert.throws(() => indexer.upsert([{ ts: 0, text: 'x', fields: { before: 'x' } }]), /bad field name/);
-  assert.throws(() => indexer.upsert([{ ts: 0, text: 'x', fields: { User: 'x' } }]), /bad field name/);
+  assert.throws(() => indexer.upsert([{ ts: 0, text: 'x', facets: { before: 'x' } }]), /bad facet name/);
+  assert.throws(() => indexer.upsert([{ ts: 0, text: 'x', facets: { User: 'x' } }]), /bad facet name/);
   const author = (value: string, ...aliases: string[]) => ({ author: { value, aliases } });
   indexer.upsert([
-    { key: 'a', ts: 1, text: 'hello', fields: author('bob') },
-    { key: 'b', ts: 2, text: 'hello', fields: author('bobby', 'robert') },
-    { key: 'c', ts: 3, text: 'hello', fields: author('carol', 'cc') },
-    { key: 'd', ts: 4, text: 'hello', fields: author('carol', 'cc') },
-    { key: 'e', ts: 5, text: 'hello', fields: { room_2: 'lobby' } },
+    { key: 'a', ts: 1, text: 'hello', facets: author('bob') },
+    { key: 'b', ts: 2, text: 'hello', facets: author('bobby', 'robert') },
+    { key: 'c', ts: 3, text: 'hello', facets: author('carol', 'cc') },
+    { key: 'd', ts: 4, text: 'hello', facets: author('carol', 'cc') },
+    { key: 'e', ts: 5, text: 'hello', facets: { room_2: 'lobby' } },
   ]);
   indexer.publish();
   const values = async () => {
     const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
-    return Object.fromEntries(await Promise.all(index.fieldNames.map(async f => [f, await index.fieldValues(f)])));
+    return Object.fromEntries(await Promise.all(index.facetNames.map(async f => [f, await index.facetValues(f)])));
   };
   assert.deepEqual(await values(), {
     author: [['bob', []], ['bobby', ['robert']], ['carol', ['cc']]],
@@ -245,11 +245,11 @@ test('field values and aliases follow the live documents', async () => {
   assert.deepEqual((await index.search('author:bob')).results.map(r => r.id), [0]);
 
   // deleting the only document by bob makes author:bob find bobby; an alias-only edit is an edit;
-  // an alias stays while any live document gives it; a field with no values left is still a field
+  // an alias stays while any live document gives it; a facet with no values left is still a facet
   indexer.delete(['a', 'e']);
   indexer.upsert([{ key: 'f', ts: 6, text: 'room_2 lobby' }]);
-  assert.deepEqual(indexer.upsert([{ key: 'b', ts: 2, text: 'hello', fields: author('bobby', 'rob') }]).updated, 1);
-  indexer.upsert([{ key: 'c', ts: 3, text: 'hello', fields: author('carol') }]);
+  assert.deepEqual(indexer.upsert([{ key: 'b', ts: 2, text: 'hello', facets: author('bobby', 'rob') }]).updated, 1);
+  indexer.upsert([{ key: 'c', ts: 3, text: 'hello', facets: author('carol') }]);
   indexer.publish();
   assert.deepEqual(await values(), { author: [['bobby', ['rob']], ['carol', ['cc']]], room_2: [] });
   const fresh = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
@@ -257,7 +257,7 @@ test('field values and aliases follow the live documents', async () => {
   assert.deepEqual((await fresh.search('room_2:lobby')).results, []);
   assert.deepEqual((await fresh.search('"room_2 lobby"')).results.map(r => r.id), [5]);
 
-  indexer.upsert([{ key: 'd', ts: 4, text: 'hello', fields: author('carol') }]);
+  indexer.upsert([{ key: 'd', ts: 4, text: 'hello', facets: author('carol') }]);
   indexer.publish();
   assert.deepEqual(await values(), { author: [['bobby', ['rob']], ['carol', []]], room_2: [] });
   indexer.close();

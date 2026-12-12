@@ -29,7 +29,7 @@ export interface List {
   chunks: Chunk[];
 }
 
-// A query clause: a document matches if it's in any of the lists (several for a prefix or a field
+// A query clause: a document matches if it's in any of the lists (several for a prefix or a facet
 // value with several matching terms, and one per segment).
 export interface ClauseLists {
   lists: List[];

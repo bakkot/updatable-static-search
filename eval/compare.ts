@@ -10,7 +10,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { SearchIndex } from '../src/client/search.ts';
-import { resolveFieldValue } from '../src/query.ts';
+import { resolveFacetValue } from '../src/query.ts';
 import { fsFetch } from '../test/helpers.ts';
 import { readRows, type Row } from './extract.ts';
 import { ROOMS, roomDir } from './common.ts';
@@ -59,7 +59,7 @@ export async function baselineResults(b: Baseline, index: SearchIndex, query: st
     rowids = [...b.all].sort((x, y) => (BigInt(x) < BigInt(y) ? -1 : 1));
   }
   const authors: Set<string>[] = [];
-  for (const f of q.fields) authors.push(new Set(resolveFieldValue(await index.fieldValues(f.field), f.value)));
+  for (const f of q.facets) authors.push(new Set(resolveFacetValue(await index.facetValues(f.facet), f.value)));
   return rowids.filter(id => {
     const row = b.byRowid.get(id)!;
     if (q.after != null && row.ts < q.after) return false;

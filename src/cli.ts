@@ -4,7 +4,7 @@
 //   static-search --state build/state.db --out site/search [--purge] [--option name=value ...] [file.jsonl ...]
 //
 // Each line is either a document to add or replace:
-//   {"key": "...", "ts": 1700000000000, "text": "...", "fields": {"author": {"value": "...", "aliases": ["..."]}}, "payload": {...}}
+//   {"key": "...", "ts": 1700000000000, "text": "...", "facets": {"author": {"value": "...", "aliases": ["..."]}}, "payload": {...}}
 // or a deletion:
 //   {"delete": "key"}
 // Prints a summary of what was published, as JSON.
