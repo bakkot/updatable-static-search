@@ -4,16 +4,12 @@ Client-side search for large static sites with incremental updates, e.g. chatlog
 
 Built for [matrix-archive-bot](https://github.com/bakkot/matrix-archive-bot). On an archive of 1.08 million chat messages, the published index is 83 MB and a typical query takes 3 round trips once the manifest is loaded (0.15–0.3 s at 40 ms latency). In a busy room updated every five minutes, a typical update, published with git, pushes under 1 KB.
 
-Requires Node 24+ to build (it uses `node:sqlite`, `using`, and runs TypeScript directly); the client runs in any modern browser (it uses `fetch` and `DecompressionStream`).
+Requires Node 24+ to build (it uses `node:sqlite` and `using`); the client runs in any modern browser (it uses `fetch` and `DecompressionStream`).
 
 ## Usage
 
-The package isn't published. From a checkout:
-
 ```sh
-npm ci
-npm run build   # dist/: the indexer, client and CLI as JS with type declarations,
-                # and dist/search-client.min.js, the client as one ES module for browsers
+npm install static-search
 ```
 
 State for the index is maintained in a sqlite db that does not need to be published, from which the published index files are derived. You upload the index files and point the client's search script at that directory.
@@ -45,7 +41,7 @@ indexer.publish();   // writes a new version of site/search/ to disk
 
 The `Indexer` constructor takes an optional third argument of tuning options, such as how many new documents to collect before indexing them (see `IndexerOptions`). The defaults should suit most uses.
 
-`facets` is for filtering: an object whose keys are facet names (here `author`) and whose values are the document's value for that facet, or an array of several. A query `name:x` keeps the documents with a matching value for facet `name`. Each value is either a string, or `{ value, aliases }`: a query matches a value by the value itself or any of its aliases (an exact match if there is one, otherwise by prefix), so the value can be a stable id (`@bakkot:matrix.org`) while people search by name (`author:bakkot`). Facet names are lowercase letters, digits and `_`, starting with a letter (`after`, `before` and `during` are reserved for dates). To resolve queries involving a facet the client downloads and caches the list of all of that facet's values and their aliases, so facets suit things with a modest number of distinct values, like authors or channel names.
+`facets` is for filtering: an object whose keys are facet names (here `author`) and whose values are the document's value for that facet, or an array of several. A query `name:x` matches the documents with a matching value for facet `name`. Each value is either a string, or `{ value, aliases }`: a query matches a value by the value itself or any of its aliases (an exact match if there is one, otherwise by prefix), so the value can be a stable id (`@bakkot:matrix.org`) while people search by name (`author:bakkot`). Facet names are lowercase letters, digits and `_`, starting with a letter (`after`, `before` and `during` are reserved for dates). To resolve queries involving a facet the client downloads and caches the list of all of that facet's values and their aliases, so facets suit things with a modest number of distinct values, like authors or channel names.
 
 `payload` is for display: it isn't indexed or searched, just stored and handed back with each result (a link to the message, say). Results also include the document's facet values (without aliases).
 
@@ -56,8 +52,7 @@ Edited and deleted documents stop matching at once, but their old text stays in 
 There is also a CLI, which reads `.jsonl` files (or stdin) whose lines are JSON objects in the format expected by `upsert` or `{"delete": key}`, applies them, and publishes:
 
 ```sh
-node src/cli.ts --state state/search.db --out site/search updates.jsonl    # in a checkout
-static-search --state state/search.db --out site/search updates.jsonl      # once installed
+npx static-search --state state/search.db --out site/search updates.jsonl
 ```
 
 ### Publishing
@@ -68,7 +63,7 @@ The first time you `.publish()` it will write the whole index to the output dire
 
 ### Searching
 
-Copy `dist/search-client.min.js` to your site and import it (or, if your site is built with a bundler, import `static-search/client`). Open the index at the URL where you published the output directory:
+Copy `node_modules/static-search/dist/search-client.min.js` to your site and import it (or, if your site is built with a bundler, import `static-search/client`). Open the index at the URL where you published the output directory:
 
 ```js
 import { SearchIndex } from './search-client.min.js';
@@ -171,3 +166,7 @@ npm run typecheck
 npm run test
 npm run test:dist
 ```
+
+## License
+
+MIT

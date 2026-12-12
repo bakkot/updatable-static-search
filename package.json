@@ -1,9 +1,20 @@
 {
   "name": "static-search",
   "version": "0.1.0",
-  "private": true,
-  "type": "module",
   "description": "Static full-text search for large, growing collections of short documents",
+  "keywords": [
+    "search",
+    "full-text search",
+    "static site",
+    "client-side",
+    "index"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bakkot/static-search.git"
+  },
+  "license": "MIT",
+  "type": "module",
   "engines": {
     "node": ">=24"
   },
@@ -11,7 +22,8 @@
     "test": "node --test 'test/*.test.ts'",
     "typecheck": "tsc --noEmit",
     "build": "rm -rf dist && tsc -p tsconfig.build.json && esbuild src/client/browser.ts --bundle --minify --format=esm --outfile=dist/search-client.min.js",
-    "test:dist": "npm run build && node --test 'test/package/*.test.mjs'"
+    "test:dist": "npm run build && node --test 'test/package/*.test.mjs'",
+    "prepack": "npm run build"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
@@ -33,7 +45,6 @@
     "./client.min.js": "./dist/search-client.min.js"
   },
   "files": [
-    "dist",
-    "src"
+    "dist"
   ]
 }
