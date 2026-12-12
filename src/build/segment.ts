@@ -13,21 +13,24 @@ import {
 } from '../format.ts';
 
 export interface SegmentOptions {
+  /** Documents are stored in buckets of ids with the same id >> bucketBits. Can't change once set. */
   bucketBits: number;
-  // the timestamp index has a range per 2^tsGroupBits ids
+  /** The timestamp index has a range per group of 2^tsGroupBits ids. Can't change once set. */
   tsGroupBits: number;
-  // target size of a dictionary block, before compression
+  /** Target size of a dictionary block, before compression. */
   dictBlockBytes: number;
-  // posting lists up to this many bytes are stored in the dictionary
+  /** Posting lists up to this many bytes are stored in the dictionary. */
   inlineBytes: number;
-  // target size of a posting chunk
+  /** Target size of a posting chunk. */
   chunkBytes: number;
-  // target size of a posting pack (a file holding several chunks)
+  /** Target size of a posting pack (a file holding several chunks). */
   packBytes: number;
-  // index bigrams of this many of the segment's most frequent words...
+  /** Index bigrams of this many of each segment's most frequent words (0: none)... */
   commonWords: number;
-  // ... among those in at least this many documents, or this fraction of the segment's documents if
-  // that's fewer (so that small segments index bigrams of the same words as large ones)
+  /**
+   * ... among those in at least this many documents, or `commonMinFraction` of the segment's
+   * documents if that's fewer (so that small segments index bigrams of the same words as large ones).
+   */
   commonMinDf: number;
   commonMinFraction: number;
 }

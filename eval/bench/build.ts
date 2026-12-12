@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import * as esbuild from 'esbuild';
 import { SITE } from '../common.ts';
+import { cli } from '../args.ts';
 
 export function buildBench(): void {
   const out = path.join(SITE, 'bench');
@@ -27,4 +28,7 @@ export function buildBench(): void {
   fs.copyFileSync(path.join(import.meta.dirname, '..', 'demo', 'index.html'), path.join(demo, 'index.html'));
 }
 
-if (import.meta.main) buildBench();
+if (import.meta.main) {
+  cli('usage: node eval/bench/build.ts   (bundles the benchmark and demo pages into eval-out/site)', {}, { max: 0 });
+  buildBench();
+}

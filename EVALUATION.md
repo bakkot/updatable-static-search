@@ -18,7 +18,7 @@ numbers are from `eval/` scripts (see the README for how to run them) on 2026-12
 | Typical update push (5-minute batch, busy day) | 16.8 KB, 8 files | 0.9 KB, 2 files |
 | Largest update push | 203 KB | 391 KB (flush + merge) |
 | Pushed over the day (85 updates) | 1.81 MB | 0.48 MB |
-| Results | | identical, both orders, all queries tested |
+| Results | | identical for every query tested, both orders (see Correctness for the restrictions) |
 
 ## Size
 
@@ -138,9 +138,10 @@ Notes:
   end state below, 34 KB, 11 KB gzipped), cold queries fetch it alongside the dictionary: about
   +1 round trip and +11 KB (`node eval/cost.ts tc39 eval-out/replay/ours`).
 - `"is the" "the is"` on irc-whatwg (11 results among 100K+ messages containing both words) is our
-  slowest query: 5 round trips, 330 KB.
+  slowest query: 5 round trips, 330 KB. FTS5 had not finished after 60 s and 1300 requests.
 - `"prototype the"` (5 results on irc-whatwg) was added after the review: "prototype" is outside
-  the 1000 most common words there, so before the change below it cost 462 requests and 1.5 MB. FTS5 had not finished after 60 s and 1300 requests.
+  the 1000 most common words there, so before the change below it cost us 462 requests and 1.5 MB.
+  FTS5 takes 773 requests and 35 s for it.
 
 ### The rare phrase of common words, before bigrams
 

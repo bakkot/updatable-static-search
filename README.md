@@ -9,39 +9,79 @@ Built for [matrix-archive-bot](https://github.com/bakkot/matrix-archive-bot)'s c
 evaluated against its current FTS5 + sql.js-httpvfs setup on the same data. In brief: typical queries
 take 3 round trips with the manifest cached (0.15–0.3 s at 40 ms latency, vs 15–60 sequential
 requests and 0.7–2.7 s), the index is 23% of the size, a typical update pushes under 1 KB (vs
-~17 KB), and results are identical. See
-[EVALUATION.md](EVALUATION.md) for the numbers.
+~17 KB), and results were identical for every query tested (in both orders; FTS5 restricted to the
+message text, as bare words here don't match sender names). See [EVALUATION.md](EVALUATION.md) for
+the numbers.
 
 No runtime dependencies. Requires Node 23.6+ to build (it uses `node:sqlite` and runs TypeScript
 directly); the client runs in any modern browser (it uses `fetch` and `DecompressionStream`).
 
 ## Usage
 
+The package isn't published. From a checkout:
+
+```sh
+npm ci
+npm run build   # dist/: the indexer, client and CLI as JS with type declarations,
+                # and dist/search-client.min.js, the client as one ES module for browsers
+```
+
+The imports below (`static-search/build`, `static-search/client`) work from a project which has
+installed this one (e.g. `npm install ../static-search`, after building it). On a plain static
+site, copy `dist/search-client.min.js` next to your page and import it directly:
+
+```html
+<script type="module">
+  import { SearchIndex } from './search-client.min.js';
+  const index = await SearchIndex.open('./search/');
+</script>
+```
+
 ### Building and updating an index
 
 ```ts
 import { Indexer } from 'static-search/build';
 
+// the build state, outside the published tree; the index's own output directory
 const indexer = new Indexer('state/search.db', 'site/search');
-indexer.upsert([
-  {
-    key: '$event-id',            // identity in the source, to edit or delete it later; optional
-    ts: 1796740455565,           // ms since the epoch
-    text: 'Array.prototype.at is stage 4',
-    fields: { author: { value: '@bakkot:matrix.org', aliases: ['bakkot'] } },
-    payload: { url: '2026-12-01#L42' },   // anything JSON; returned with results
-  },
-]);
-indexer.delete(['$other-event-id']);
-indexer.publish();   // writes a new version of site/search/
+try {
+  indexer.upsert([
+    {
+      key: '$event-id',            // identity in the source, to edit or delete it later
+      ts: 1796740455565,           // ms since the epoch
+      text: 'Array.prototype.at is stage 4',
+      fields: { author: { value: '@bakkot:matrix.org', aliases: ['bakkot'] } },
+      payload: { url: '2026-12-01#L42' },   // anything JSON; returned with results
+    },
+  ]);
+  indexer.delete(['$other-event-id']);
+  indexer.publish();   // writes a new version of site/search/
+} finally {
+  indexer.close();
+}
 ```
 
-Call `upsert`/`delete`/`publish` as often as you like: re-upserting an unchanged document is a no-op,
-and a publish that changes nothing rewrites nothing but the manifest's timestamp. There is also a CLI
-which reads JSON lines (`{"key":…, "ts":…, "text":…}` or `{"delete": key}`):
+Call `upsert`/`delete`/`publish` as often as you like. Re-upserting an unchanged document **with the
+same key** is a no-op, and a publish that changes nothing rewrites nothing but the manifest's
+timestamp. A document without a key is always added as a new one, so a source that may replay
+documents (re-reading a day's log, say) needs stable keys, made up if need be (e.g. day and line
+number); the key is also what an edit or deletion refers to.
+
+Keep both the state database and the output directory between runs: they're one unit. The output
+directory must be the index's own (publishing deletes anything in its `seg/` and `fields/` that the
+manifest doesn't reference), and the state database must not be inside it. If the output directory
+is lost, restore it (`publish` refuses to run when it's missing segments the database records); if
+the database is lost, rebuild from every source document into a fresh output directory.
+
+Options (`new Indexer(state, out, { recentMaxDocs: 500 })`, see `IndexerOptions`) are checked when
+the indexer is opened and saved in the state database.
+
+There is also a CLI, which reads JSON lines (`{"key":…, "ts":…, "text":…}` or `{"delete": key}`)
+from files or stdin, applies them, and publishes:
 
 ```sh
-static-search --state state/search.db --out site/search updates.jsonl
+node dist/cli.js --state state/search.db --out site/search updates.jsonl   # in a checkout
+static-search --state state/search.db --out site/search updates.jsonl      # once installed
 ```
 
 Edited and deleted documents stop matching at once, but their old text stays in published segment
@@ -67,15 +107,22 @@ even with no values left, so `author:bob` never turns into a text search.
 import { SearchIndex } from 'static-search/client';
 
 const index = await SearchIndex.open('https://example.com/search/');
-const page = await index.search('author:bakkot "array prototype" after:2024', { order: 'newest', limit: 25 });
+const query = 'author:bakkot "array prototype" after:2024';
+const options = { order: 'newest', limit: 25 } as const;
+const page = await index.search(query, options);
 for (const r of page.results) console.log(r.ts, r.text, r.payload);
-const next = await index.search('...', { cursor: page.cursor });   // the next page
+if (page.cursor !== null) {
+  // the next page: the same query and order, and the cursor as returned
+  const next = await index.search(query, { ...options, cursor: page.cursor });
+  // (a full page always has a cursor, so the next page may be empty)
+}
 ```
 
 `SearchIndex.open` takes `cacheBytes` (roughly how much memory to spend caching index files;
-default 64 MB) and `logLimit` (how many requests to keep in `requestLog()`; default 1000). `search`
-takes a `signal`, to abandon a search that's been superseded (e.g. as the user types): an aborted
-search rejects with the signal's reason, whatever stage it was at.
+default 64 MB), `maxConcurrent` (requests in flight; default 32) and `logLimit` (how many requests
+to keep in `requestLog()`; default 1000). `search` takes a `signal`, to abandon a search that's been
+superseded (e.g. as the user types): an aborted search rejects with the signal's reason, whatever
+stage it was at. Invalid options are a `RangeError`, an invalid query a `QueryError`.
 
 Query syntax:
 
@@ -91,21 +138,35 @@ Query syntax:
 All parts must match. Tokens are runs of Unicode letters and numbers, lowercased, with diacritics
 removed, so `@user` and `#tc39` find `user` and `tc39`, and `don't` finds "don't" but not "don".
 
-Pagination is by cursor (the last result's id), so documents added between pages don't shift them.
+Pagination is by cursor, a position in id order, so documents added between pages don't shift them.
+Pages are chosen in id order and then sorted by timestamp, so the cursor is the id of the page's last
+result in id order, not necessarily of its last displayed result: always pass `page.cursor` as is.
 If the index is republished while a client is using it and a file it needs has gone, the client
-reloads the manifest and resumes from its cursor.
+reloads the manifest and resumes from its cursor. A client refuses an index in a format it doesn't
+know (after an upgrade, update the client too).
 
 ### In matrix-archive-bot
 
-`eval/` shows the mapping (`eval/common.ts`'s `toDoc`, `eval/replay.ts` for incremental updates). To
-replace `render-sql.js`:
+`eval/` shows the mapping: `toDoc` in `eval/common.ts` turns a row into a document, and
+`eval/replay.ts` does incremental updates. To replace `render-sql.js`:
 
-- For each day whose search signature changed (as now), compute each event's row with `rowFor`, and
-  upsert `{ key: event.id ?? `${day}/${dayIdx}`, ts, text: content.body, fields: { author: { value:
-  senderId, aliases: [shortName, senderName] } }, payload: { n: senderName, i: idx, t: thread,
-  r: thread_role } }`; delete the keys of events whose row is now null (hidden, deleted). Unchanged
-  documents are skipped, so re-upserting a whole day is cheap. Then `publish()` once per room.
-- Keep the state database (`state/`) alongside the existing state; deleting it rebuilds everything.
+- For each day whose search signature changed (as now), compute each event's row with `rowFor` and
+  upsert it as `toDoc` does:
+
+  ```ts
+  indexer.upsert([{
+    key: event.id ?? `${day}/${dayIdx}`,   // IRC lines have no id: day and position are stable
+    ts,
+    text: content.body,
+    fields: { author: { value: senderId, aliases: [shortName, senderName] } },
+    payload: { n: senderName, i: idx, t: thread, r: thread_role },
+  }]);
+  ```
+
+  Delete the keys of events whose row is now null (hidden, deleted). Unchanged documents are
+  skipped, so re-upserting a whole day is cheap. Then `publish()` once per room.
+- Keep each room's state database (e.g. under `state/`, outside `logs/docs/`) along with the
+  published `_indexes/ROOM/`; losing the database means rebuilding the room from scratch.
 - On the search page, `SearchIndex.open('../_indexes/ROOM/')` replaces the sql.js-httpvfs worker; the
   results carry the payload for building links as `renderEvent` does now.
 - Bare words no longer match sender names (FTS5 searched both columns); use `author:`.
@@ -116,20 +177,23 @@ replace `render-sql.js`:
 
 ```
 manifest.json          lists the segments, the recent segment's and field files' versions
-recent.json            the recent segment: the newest documents, unindexed
+recent.json            the recent segment: the newest documents, and new versions of edited ones
+                         however old, unindexed
 fields/author.json     field values and their aliases
 seg/<hash>/            an immutable indexed segment:
   t<n>.bin               dictionary blocks
   p<n>.bin               posting packs
-  d<bucket>.bin          document store, 64 documents per bucket
-  ts.bin                 timestamp range of each document bucket
+  d<bucket>.bin          document store: ids id>>6 == bucket (64 ids per bucket by default)
+  ts.bin                 timestamp range of each group of 1024 ids (by default)
 ```
 
 All `.bin` files are deflate-compressed (`DecompressionStream` decompresses them in the browser).
 No range requests: every block is its own file, so any static host works and every file is cacheable.
 
 **Dictionary.** Each segment's terms, sorted, front-coded, in ~8 KB blocks; the manifest has a
-separator for each block, so a lookup is one fetch per term per segment, all in parallel. An entry
+separator for each block (a string no greater than the block's first term, and greater than every
+term before it, often shorter than either), so a lookup fetches the block of the last separator
+that's no greater than the term: one fetch per term per segment, all in parallel. An entry
 holds the term's document frequency and either its postings inline (if they fit in 48 bytes, which
 covers most terms) or a list of posting chunks with their id ranges and counts.
 
@@ -199,19 +263,22 @@ segment's members, and field aliases with a count of the live documents giving e
 - `src/build/`: the indexer and segment writer. `src/cli.ts`: the CLI.
 - `src/client/`: the client.
 - `test/`: unit tests, and randomized end-to-end tests against brute force through updates, edits,
-  deletions, flushes and merges.
+  deletions, flushes and merges. `test/package/`: a smoke test of the built package.
 - `eval/`: the evaluation against matrix-archive-bot's data and FTS5 setup (see EVALUATION.md).
 
 ```sh
 npm test            # tests
 npm run typecheck
 npm run build       # dist/: JS and type declarations, and dist/search-client.min.js for browsers
+npm run test:dist   # builds, then tests the built package as a consumer would import it
 ```
 
 ### Running the evaluation
 
-Needs a checkout of matrix-archive-bot with its logs in `matrix-archive-bot/` (ignored by git), and
-Chrome. Outputs go to `eval-out/` (ignored).
+Needs a checkout of matrix-archive-bot in `matrix-archive-bot/` (ignored by git) with its logs and
+its dependencies installed (`npm ci` there: the eval uses its model code, and its sql.js-httpvfs
+for the FTS5 benchmark), and Chrome (`CHROME=/path/to/chrome`; the default is the macOS location).
+Outputs go to `eval-out/` (ignored). The scripts take `--help`.
 
 ```sh
 node eval/extract.ts "TC39 Delegates" "#whatwg"   # rows, as the bot indexes them
@@ -221,6 +288,6 @@ node eval/cost.ts tc39                            # costs in Node over a simulat
 node eval/bench.ts tc39                           # costs in headless Chrome, both engines
 node eval/replay.ts                               # update replay with git push sizes
 node eval/longrun.ts tc39                         # years of daily publishes, with edits and deletions
-node eval/layout.ts STATE SITE --opts '{...}'      # query costs with segments rebuilt with other options
+node eval/layout.ts STATE SITE --opt name=value  # query costs with segments rebuilt with other options
 node eval/bench/build.ts && node eval/server.ts  # then https://localhost:8443/demo/
 ```
