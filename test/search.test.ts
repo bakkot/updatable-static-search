@@ -30,7 +30,7 @@ const QUERIES = [
   'the', 'spec', 'the spec', '"the spec"', 'spec the', '"spec the"', 'stage 3', 'xylophone', 'shadow dom',
   '"shadow dom"', 'Array.prototype.at', 'array prototype at', "don't", '@user', '#tc39', 'decorat*', 'deco*',
   '"the decorat"*', 'author:alice', 'author:bo the', 'author:nobody', 'the after:2021-01-01', 'spec before:2020-06',
-  'the during:2020-03', 'author:carol during:2020', 'a of is the', 'temporal temporal', 'nonexistent', 'the nonexistent',
+  'the during:2020-03', 'the after:2020-03-15T12:30 before:2020-05-01T06', 'spec during:2020-02-10T00', 'author:carol during:2020', 'a of is the', 'temporal temporal', 'nonexistent', 'the nonexistent',
 ];
 
 for (const commonWords of [0, 5, 1000]) test(`search matches brute force through updates, flushes and merges (commonWords ${commonWords})`, async () => {

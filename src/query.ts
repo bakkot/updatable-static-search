@@ -7,9 +7,11 @@
 //   word*         prefix search on the word's last token (at least MIN_PREFIX characters);
 //                 also "a phr"* for a phrase ending in a prefix
 //   facet:value   a facet filter (e.g. author:bakkot), for facets the index has; value may be "quoted"
-//   after:DATE    on or after DATE; DATE is YYYY, YYYY-MM or YYYY-MM-DD (UTC)
-//   before:DATE   before DATE
-//   during:DATE   within DATE
+//   after:TIME    on or after the start of TIME
+//   before:TIME   before the start of TIME
+//   during:TIME   within TIME
+//                 TIME is a span in UTC: YYYY, YYYY-MM, YYYY-MM-DD, YYYY-MM-DDTHH, YYYY-MM-DDTHH:MM or
+//                 YYYY-MM-DDTHH:MM:SS, optionally ending in Z (e.g. 2024-03-05T14:30 is that minute)
 // All parts must match. Parts without any letters or numbers are ignored.
 
 import { tokenize } from './tokenizer.ts';
@@ -50,7 +52,7 @@ export interface ParsedQuery {
 }
 
 const PART_RE = /([A-Za-z][A-Za-z0-9_]*):(?:"([^"]*)"?|(\S*))|"([^"]*)"?(\*?)|(\S+)/g;
-const DATE_RE = /^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?$/;
+const TIME_RE = /^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2})(?:T(\d{1,2})(?::(\d{2})(?::(\d{2}))?)?)?)?)?Z?$/i;
 
 export function parseQuery(input: string, facetNames: readonly string[] = []): ParsedQuery {
   const q: ParsedQuery = { clauses: [], phrases: [], facets: [], after: null, before: null };
@@ -78,7 +80,7 @@ export function parseQuery(input: string, facetNames: readonly string[] = []): P
       const lower = name.toLowerCase();
       const value = quotedValue ?? plainValue ?? '';
       if (lower === 'after' || lower === 'before' || lower === 'during') {
-        const [start, end] = dateRange(value);
+        const [start, end] = timeRange(value);
         if (lower === 'after' || lower === 'during') q.after = Math.max(q.after ?? -Infinity, start);
         if (lower === 'before') q.before = Math.min(q.before ?? Infinity, start);
         if (lower === 'during') q.before = Math.min(q.before ?? Infinity, end);
@@ -104,18 +106,28 @@ export function parseQuery(input: string, facetNames: readonly string[] = []): P
   return q;
 }
 
-// [start, end) of a YYYY, YYYY-MM or YYYY-MM-DD date in UTC, in ms
-export function dateRange(s: string): [number, number] {
-  const m = DATE_RE.exec(s);
-  if (m == null) throw new QueryError(`bad date "${s}": use YYYY, YYYY-MM or YYYY-MM-DD`);
-  const y = Number(m[1]);
-  if (m[2] == null) return [Date.UTC(y, 0, 1), Date.UTC(y + 1, 0, 1)];
-  const mo = Number(m[2]) - 1;
-  if (mo < 0 || mo > 11) throw new QueryError(`bad month in "${s}"`);
-  if (m[3] == null) return [Date.UTC(y, mo, 1), Date.UTC(y, mo + 1, 1)];
-  const d = Number(m[3]);
-  if (d < 1 || d > 31) throw new QueryError(`bad day in "${s}"`);
-  return [Date.UTC(y, mo, d), Date.UTC(y, mo, d + 1)];
+// [start, end) in ms of a time span in UTC: a year, month, day, hour, minute or second, written
+// YYYY, YYYY-MM, YYYY-MM-DD, YYYY-MM-DDTHH, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS (optionally with a
+// trailing Z)
+export function timeRange(s: string): [number, number] {
+  const m = TIME_RE.exec(s);
+  if (m == null) throw new QueryError(`bad time "${s}": use YYYY, YYYY-MM, YYYY-MM-DD, or a time such as 2024-03-05T14:30 (UTC)`);
+  const [y, mo, d, h, mi, sec] = m.slice(1).map(x => (x == null ? null : Number(x)));
+  const check = (v: number | null, min: number, max: number, what: string) => {
+    if (v != null && (v < min || v > max)) throw new QueryError(`bad ${what} in "${s}"`);
+  };
+  check(mo, 1, 12, 'month');
+  check(d, 1, mo == null ? 31 : new Date(Date.UTC(y!, mo, 0)).getUTCDate(), 'day');
+  check(h, 0, 23, 'hour');
+  check(mi, 0, 59, 'minute');
+  check(sec, 0, 59, 'second');
+  // the span's start, and the same with its last given part incremented
+  const parts = [y!, (mo ?? 1) - 1, d ?? 1, h ?? 0, mi ?? 0, sec ?? 0];
+  const given = [y, mo, d, h, mi, sec].filter(v => v != null).length;
+  const end = [...parts];
+  end[given - 1]++;
+  const utc = (p: number[]) => Date.UTC(p[0], p[1], p[2], p[3], p[4], p[5]);
+  return [utc(parts), utc(end)];
 }
 
 function hasSequence(tokens: string[], phrase: Phrase): boolean {

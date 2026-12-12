@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { tokenize } from '../src/tokenizer.ts';
-import { parseQuery, QueryError, dateRange, matches, resolveFacetValue } from '../src/query.ts';
+import { parseQuery, QueryError, timeRange, matches, resolveFacetValue } from '../src/query.ts';
 
 test('tokenize splits on punctuation and folds', () => {
   assert.deepEqual(tokenize('Array.prototype.at'), ['array', 'prototype', 'at']);
@@ -35,7 +35,20 @@ test('prefixes, facets, dates', () => {
   assert.deepEqual(q.facets, [{ facet: 'author', value: 'bakkot' }]);
   assert.equal(q.after, Date.UTC(2020, 0, 1));
   assert.equal(q.before, Date.UTC(2021, 5, 1));
-  assert.deepEqual(dateRange('2020-02'), [Date.UTC(2020, 1, 1), Date.UTC(2020, 2, 1)]);
+  assert.deepEqual(timeRange('2020-02'), [Date.UTC(2020, 1, 1), Date.UTC(2020, 2, 1)]);
+  assert.deepEqual(timeRange('2020-12'), [Date.UTC(2020, 11, 1), Date.UTC(2021, 0, 1)]);
+  assert.deepEqual(timeRange('2020-02-29'), [Date.UTC(2020, 1, 29), Date.UTC(2020, 2, 1)]);
+  assert.deepEqual(timeRange('2024-03-05T14'), [Date.UTC(2024, 2, 5, 14), Date.UTC(2024, 2, 5, 15)]);
+  assert.deepEqual(timeRange('2024-03-05T23:59'), [Date.UTC(2024, 2, 5, 23, 59), Date.UTC(2024, 2, 6)]);
+  assert.deepEqual(timeRange('2024-03-05T14:30:15Z'), [Date.UTC(2024, 2, 5, 14, 30, 15), Date.UTC(2024, 2, 5, 14, 30, 16)]);
+  assert.deepEqual(timeRange('2024-03-05t14:30z'), timeRange('2024-03-05T14:30'));
+  for (const bad of ['2021-02-29', '2024-13', '2024-03-05T24', '2024-03-05T14:60', '2024-03-05T14:30:60', '2024-03-05 14:30', '2024-03-05T', '2024-03-05T14:3', 'yesterday', '2024-03-05T14:30+01:00']) {
+    assert.throws(() => timeRange(bad), QueryError, bad);
+  }
+  const q2 = parseQuery('spec after:2024-03-05T14:30 before:2024-03-05T15', ['author']);
+  assert.equal(q2.after, Date.UTC(2024, 2, 5, 14, 30));
+  assert.equal(q2.before, Date.UTC(2024, 2, 5, 15));
+  assert.equal(parseQuery('spec during:2024-03-05T14').before, Date.UTC(2024, 2, 5, 15));
   assert.throws(() => parseQuery('de*'), QueryError);
   assert.throws(() => parseQuery('!!!'), QueryError);
   // unknown facet names are text
