@@ -6,9 +6,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { Indexer } from 'static-search/build';
-import { SearchIndex } from 'static-search/client';
-import * as bundle from 'static-search/client.min.js';
+import { Indexer } from 'updatable-static-search/build';
+import { SearchIndex } from 'updatable-static-search/client';
+import * as bundle from 'updatable-static-search/client.min.js';
 
 function fsFetch(dir) {
   return async url => {
@@ -18,7 +18,7 @@ function fsFetch(dir) {
 }
 
 test('the built package builds an index, and both client builds search it, page by page', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'static-search-dist-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'updatable-static-search-dist-'));
   const out = path.join(dir, 'site', 'search');
   {
     using indexer = new Indexer(path.join(dir, 'state', 'search.db'), out);

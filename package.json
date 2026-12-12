@@ -1,5 +1,5 @@
 {
-  "name": "static-search",
+  "name": "updatable-static-search",
   "version": "0.1.0",
   "description": "Static full-text search for large, growing collections of short documents",
   "keywords": [
@@ -11,7 +11,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/bakkot/static-search.git"
+    "url": "git+https://github.com/bakkot/updatable-static-search.git"
   },
   "license": "MIT",
   "type": "module",

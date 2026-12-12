@@ -1,4 +1,4 @@
-# static-search
+# updatable-static-search
 
 Client-side search for large static sites with incremental updates, e.g. chatlogs. If you're fine rebuilding the whole index whenever something changes, you should probably use something like [Pagefind](https://pagefind.app/).
 
@@ -11,7 +11,7 @@ Requires Node 24+ to build (it uses `node:sqlite` and `using`); the client runs 
 ## Usage
 
 ```sh
-npm install static-search
+npm install updatable-static-search
 ```
 
 State for the index is maintained in a sqlite db that does not need to be published, from which the published index files are derived. You upload the index files and point the client's search script at that directory.
@@ -19,7 +19,7 @@ State for the index is maintained in a sqlite db that does not need to be publis
 ### Building and updating an index
 
 ```ts
-import { Indexer } from 'static-search/build';
+import { Indexer } from 'updatable-static-search/build';
 
 // takes the state database and the output directory
 // if you don't use the `using` syntax, you must manually call `indexer.close()` when you're done with it
@@ -63,7 +63,7 @@ The first time you `.publish()` it will write the whole index to the output dire
 
 ### Searching
 
-Copy `node_modules/static-search/dist/search-client.min.js` to your site and import it (or, if your site is built with a bundler, import `static-search/client`). Open the index at the URL where you published the output directory:
+Copy `node_modules/updatable-static-search/dist/search-client.min.js` to your site and import it (or, if your site is built with a bundler, import `updatable-static-search/client`). Open the index at the URL where you published the output directory:
 
 ```js
 import { SearchIndex } from './search-client.min.js';
@@ -146,7 +146,7 @@ The state database holds every document and records which segment each one is in
 
 matrix-archive-bot's original search was an SQLite FTS5 database per room, queried in the browser by SQLite compiled to wasm (sql.js-httpvfs) reading the database file with range requests. On the same data, measured in headless Chrome at 40 ms latency and 10 Mbit/s:
 
-| | FTS5 + sql.js-httpvfs | static-search |
+| | FTS5 + sql.js-httpvfs | updatable-static-search |
 |---|---|---|
 | Size, all 35 rooms | 447.5 MB | 105.1 MB |
 | Typical query, index already opened | 15–60 sequential requests, 0.7–2.7 s | 3 rounds of parallel requests, 0.15–0.3 s |

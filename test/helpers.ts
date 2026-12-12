@@ -5,7 +5,7 @@ import os from 'node:os';
 import type { FetchFn } from '../src/client/fetcher.ts';
 
 export function tmpDir(name: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), `static-search-${name}-`));
+  return fs.mkdtempSync(path.join(os.tmpdir(), `updatable-static-search-${name}-`));
 }
 
 // a fetch which serves files from `root`
