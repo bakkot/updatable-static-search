@@ -2,8 +2,8 @@
 //
 // Documents get numeric ids in arrival order, never reused: within a batch they are sorted by
 // timestamp, and each new document gets the next id. So a document added later with an older
-// timestamp than existing ones still gets the next id; pages of results are in id order, which is
-// nearly but not exactly timestamp order (the client sorts each page by timestamp).
+// timestamp than existing ones still gets the next id; results are in id order, which is nearly but
+// not exactly timestamp order.
 //
 // Publishing is LSM-style:
 // - New documents, and new versions of edited ones, go in the "recent" segment: one unindexed JSON
@@ -178,6 +178,7 @@ export class Indexer {
         );
         -- the version of each document in each segment, live or not
         create table if not exists members (seg text, id integer, hash text not null, primary key (seg, id)) without rowid;
+        create index if not exists members_version on members(id, hash);
         -- the members of each segment whose version there is obsolete (edited or deleted since)
         create table if not exists dead (seg text, id integer, primary key (seg, id)) without rowid;
         -- a hash of each mutable file last written to the output directory, to skip rewriting it
@@ -374,6 +375,11 @@ export class Indexer {
   private addSegment(docs: Version[]): string {
     const opts = segmentOptions(this.opts);
     const info = writeSegment(this.out, docs.map(d => d.doc), opts);
+    // The same documents can make a segment identical to one still recorded: e.g. after an edit
+    // that's reverted, or that changes only aliases (which aren't in segments), every member of the
+    // old segment has been replaced by an identical version. Then the old records go, and the
+    // files stay.
+    if (this.db.prepare('select 1 from segs where path = ?').get(info.path) != null) this.dropSegment(info.path);
     this.db.prepare('insert into segs (path, docs, min_id, max_id, dict, opts) values (?, ?, ?, ?, ?, ?)')
       .run(info.path, info.docs, info.minId, info.maxId, JSON.stringify(info.dict), JSON.stringify(opts));
     const member = this.db.prepare('insert into members (seg, id, hash) values (?, ?, ?)');
@@ -386,11 +392,16 @@ export class Indexer {
   }
 
   private dropSegment(p: string): void {
+    // older versions this segment holds, and no other does (versions is small: it holds only
+    // superseded versions)
+    this.db.prepare(`
+      delete from versions
+      where exists (select 1 from members m where m.seg = ? and m.id = versions.id and m.hash = versions.hash)
+        and not exists (select 1 from members m where m.id = versions.id and m.hash = versions.hash and m.seg != ?)
+    `).run(p, p);
     this.db.prepare('delete from segs where path = ?').run(p);
     this.db.prepare('delete from members where seg = ?').run(p);
     this.db.prepare('delete from dead where seg = ?').run(p);
-    // older versions no segment holds any more
-    this.db.prepare('delete from versions where not exists (select 1 from members m where m.id = versions.id and m.hash = versions.hash)').run();
   }
 
   private deadCount(p: string): number {
@@ -417,7 +428,9 @@ export class Indexer {
     return { manifest, flushed, merged, rewritten, removedFiles };
   }
 
-  // The published manifest, if it and every file it references exist.
+  // The published manifest, if it and every file and segment directory it references exist. (Files
+  // inside segment directories aren't checked, to avoid touching thousands of files on every
+  // publish: if one is lost, delete its segment's directory, and the next publish writes it again.)
   private intactManifest(): Manifest | null {
     const file = path.join(this.out, 'manifest.json');
     if (!fs.existsSync(file)) return null;
@@ -443,7 +456,7 @@ export class Indexer {
     return this.removeUnreferenced(manifest);
   }
 
-  // Writes a segment's files if they're missing, from the versions of documents it holds.
+  // Writes a segment's directory if it's missing, from the versions of documents it holds.
   private renderSegment(row: SegRow): void {
     if (fs.existsSync(path.join(this.out, row.path))) return;
     const info = writeSegment(this.out, this.segmentDocs(row.path), JSON.parse(row.opts) as SegmentOptions);

@@ -48,6 +48,11 @@ test('prefixes, facets, dates', () => {
   assert.deepEqual(timeRange('2020-02'), [Date.UTC(2020, 1, 1), Date.UTC(2020, 2, 1)]);
   assert.deepEqual(timeRange('2020-12'), [Date.UTC(2020, 11, 1), Date.UTC(2021, 0, 1)]);
   assert.deepEqual(timeRange('2020-02-29'), [Date.UTC(2020, 1, 29), Date.UTC(2020, 2, 1)]);
+  // years before 100 aren't taken as 19xx
+  assert.deepEqual(timeRange('0099').map(t => new Date(t).getUTCFullYear()), [99, 100]);
+  assert.equal(new Date(timeRange('0050-02')[0]).getUTCFullYear(), 50);
+  assert.throws(() => timeRange('0100-02-29'), QueryError);
+  assert.doesNotThrow(() => timeRange('0004-02-29'));
   assert.deepEqual(timeRange('2024-03-05T14'), [Date.UTC(2024, 2, 5, 14), Date.UTC(2024, 2, 5, 15)]);
   assert.deepEqual(timeRange('2024-03-05T23:59'), [Date.UTC(2024, 2, 5, 23, 59), Date.UTC(2024, 2, 6)]);
   assert.deepEqual(timeRange('2024-03-05T14:30:15Z'), [Date.UTC(2024, 2, 5, 14, 30, 15), Date.UTC(2024, 2, 5, 14, 30, 16)]);

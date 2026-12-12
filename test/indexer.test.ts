@@ -175,3 +175,47 @@ test('a publish with nothing to do does nothing, unless the output is damaged or
   using ix = new Indexer(state, out, { recentMaxDocs: 2 });
   assert.equal(ix.publish().flushed, true);
 });
+
+test('a new segment identical to a recorded one replaces it', async () => {
+  // an edit of only aliases (which aren't in segments) replaces every member with an identical version
+  {
+    const dir = tmpDir('same-aliases');
+    const out = path.join(dir, 'out');
+    using ix = new Indexer(path.join(dir, 'state.db'), out);
+    for (const alias of ['first', 'second']) {
+      ix.upsert(Array.from({ length: 1000 }, (_, i) => ({ key: String(i), ts: i, text: 'hi', facets: { author: { value: 'x', aliases: [alias] } } })));
+      assert.equal(ix.publish().flushed, true);
+    }
+    const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+    const all = await index.search('hi', { limit: 2000 });
+    assert.equal(new Set(all.results.map(r => r.id)).size, 1000);
+    assert.equal(all.results.length, 1000);
+    assert.deepEqual(await index.facetValues('author'), [['x', ['second']]]);
+    assert.equal((await index.search('author:second', { limit: 2000 })).results.length, 1000);
+    // (author:first is now a prefix of nothing, so it matches nothing)
+    assert.equal((await index.search('author:first')).results.length, 0);
+    const before = snapshot(out);
+    fs.rmSync(out, { recursive: true });
+    ix.publish();
+    assert.deepEqual(snapshot(out), before);
+  }
+  // an edit reverted before the next publish
+  {
+    const dir = tmpDir('same-revert');
+    const out = path.join(dir, 'out');
+    using ix = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 1 });
+    ix.upsert([{ key: 'a', ts: 1, text: 'original' }]);
+    ix.publish();
+    ix.upsert([{ key: 'a', ts: 1, text: 'edited' }]);
+    ix.upsert([{ key: 'a', ts: 1, text: 'original' }]);
+    ix.publish();
+    const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+    assert.deepEqual((await index.search('original')).results.map(r => r.id), [0]);
+    assert.deepEqual((await index.search('edited')).results, []);
+    assert.deepEqual(index.manifest.segments.map(s => s.dead), [[]]);
+    const before = snapshot(out);
+    fs.rmSync(out, { recursive: true });
+    ix.publish();
+    assert.deepEqual(snapshot(out), before);
+  }
+});

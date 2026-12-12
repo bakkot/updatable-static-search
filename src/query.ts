@@ -117,7 +117,7 @@ export function timeRange(s: string): [number, number] {
     if (v != null && (v < min || v > max)) throw new QueryError(`bad ${what} in "${s}"`);
   };
   check(mo, 1, 12, 'month');
-  check(d, 1, mo == null ? 31 : new Date(Date.UTC(y!, mo, 0)).getUTCDate(), 'day');
+  check(d, 1, mo == null ? 31 : new Date(utc([y!, mo, 0, 0, 0, 0])).getUTCDate(), 'day');
   check(h, 0, 23, 'hour');
   check(mi, 0, 59, 'minute');
   check(sec, 0, 59, 'second');
@@ -126,8 +126,16 @@ export function timeRange(s: string): [number, number] {
   const given = [y, mo, d, h, mi, sec].filter(v => v != null).length;
   const end = [...parts];
   end[given - 1]++;
-  const utc = (p: number[]) => Date.UTC(p[0], p[1], p[2], p[3], p[4], p[5]);
   return [utc(parts), utc(end)];
+}
+
+// ms since the epoch of [year, month (0-11), day, hour, minute, second] in UTC; out-of-range parts
+// carry over. (Unlike Date.UTC, which takes years 0-99 to mean 1900-1999.)
+function utc([y, mo, d, h, mi, sec]: number[]): number {
+  const t = new Date(0);
+  t.setUTCFullYear(y, mo, d);
+  t.setUTCHours(h, mi, sec, 0);
+  return t.getTime();
 }
 
 function hasSequence(tokens: string[], phrase: Phrase): boolean {

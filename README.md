@@ -5,9 +5,9 @@ rebuilding the whole index whenever something changes, you should probably use s
 [Pagefind](https://pagefind.app/).
 
 Built for [matrix-archive-bot](https://github.com/bakkot/matrix-archive-bot). On an archive of 1.08
-million chat messages, the published index is 83 MB, a typical query takes 3 round trips once the
-manifest is loaded (0.15–0.3 s at 40 ms latency), and a typical update, published with git, pushes
-under 1 KB.
+million chat messages, the published index is 83 MB and a typical query takes 3 round trips once the
+manifest is loaded (0.15–0.3 s at 40 ms latency). In a busy room updated every five minutes, a
+typical update, published with git, pushes under 1 KB.
 
 Requires Node 24+ to build (it uses `node:sqlite`, `using`, and runs TypeScript directly); the
 client runs in any modern browser (it uses `fetch` and `DecompressionStream`).
