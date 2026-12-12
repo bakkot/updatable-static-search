@@ -143,3 +143,28 @@ test('an indexer is disposable, and closing twice is harmless', () => {
   using again = new Indexer(path.join(dir, 'state.db'), path.join(dir, 'out'));
   assert.deepEqual(again.upsert([{ key: 'a', ts: 1, text: 'one' }]), { added: 0, updated: 0, unchanged: 1 });
 });
+
+test('a publish with nothing to do does nothing, unless the output is damaged or the options changed', () => {
+  const dir = tmpDir('noop');
+  const state = path.join(dir, 'state.db');
+  const out = path.join(dir, 'out');
+  {
+    using ix = new Indexer(state, out, { recentMaxDocs: 10 });
+    ix.upsert([1, 2, 3].map(i => ({ key: `k${i}`, ts: i, text: `doc ${i}` })));
+    ix.publish();
+    const manifest = path.join(out, 'manifest.json');
+    fs.utimesSync(manifest, 0, 0);
+    // unchanged documents, and deletions of nothing, aren't changes
+    ix.upsert([{ key: 'k1', ts: 1, text: 'doc 1' }]);
+    ix.delete(['nonexistent']);
+    assert.deepEqual(ix.publish().removedFiles, []);
+    assert.equal(fs.statSync(manifest).mtimeMs, 0, 'not rewritten');
+    // a damaged output directory is repaired
+    fs.rmSync(path.join(out, 'recent.json'));
+    ix.publish();
+    assert.ok(fs.existsSync(path.join(out, 'recent.json')));
+  }
+  // new options can mean a flush
+  using ix = new Indexer(state, out, { recentMaxDocs: 2 });
+  assert.equal(ix.publish().flushed, true);
+});

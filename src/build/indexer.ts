@@ -187,7 +187,11 @@ export class Indexer {
       }
       validateIndexerOptions(opts, true);
       this.opts = opts;
-      this.setMeta('options', JSON.stringify(this.opts));
+      if (stored !== JSON.stringify(this.opts)) {
+        this.setMeta('options', JSON.stringify(this.opts));
+        // (new options may mean flushing or merging)
+        this.noteChange();
+      }
       this.stmts = prepareStatements(this.db);
     } catch (e) {
       this.db.close();
@@ -214,6 +218,11 @@ export class Indexer {
 
   private setMeta(k: string, v: string): void {
     this.db.prepare('insert or replace into meta (k, v) values (?, ?)').run(k, v);
+  }
+
+  // Counts a change to the state, so that the next publish doesn't skip its work.
+  private noteChange(): void {
+    this.setMeta('changes', String(Number(this.getMeta('changes') ?? 0) + 1));
   }
 
   private transaction<T>(fn: () => T): T {
@@ -294,6 +303,7 @@ export class Indexer {
         }
       }
       this.setMeta('nextId', String(nextId));
+      if (counts.added + counts.updated > 0) this.noteChange();
     });
     return counts;
   }
@@ -311,6 +321,7 @@ export class Indexer {
           n++;
         }
       }
+      if (n > 0) this.noteChange();
     });
     return n;
   }
@@ -372,10 +383,26 @@ export class Indexer {
    * a client never sees it before what it references), and removes files no longer referenced.
    */
   publish(opts: PublishOptions = {}): PublishResult {
+    // nothing has changed since the last publish, and its output is all there: nothing to do
+    const changes = this.getMeta('changes') ?? '0';
+    if (!opts.purge && this.getMeta('publishedChanges') === changes) {
+      const manifest = this.intactManifest();
+      if (manifest != null) return { manifest, flushed: false, merged: 0, rewritten: 0, removedFiles: [] };
+    }
     const { flushed, merged, rewritten } = this.transaction(() => this.compact(opts));
     const removedFiles = this.render();
+    this.setMeta('publishedChanges', changes);
     const manifest = JSON.parse(fs.readFileSync(path.join(this.out, 'manifest.json'), 'utf8')) as Manifest;
     return { manifest, flushed, merged, rewritten, removedFiles };
+  }
+
+  // The published manifest, if it and every file it references exist.
+  private intactManifest(): Manifest | null {
+    const file = path.join(this.out, 'manifest.json');
+    if (!fs.existsSync(file)) return null;
+    const m = JSON.parse(fs.readFileSync(file, 'utf8')) as Manifest;
+    const paths = [...m.segments.map(s => s.path), ...Object.values(m.facets).map(f => f.path), ...(m.recent == null ? [] : [m.recent.path])];
+    return paths.every(p => fs.existsSync(path.join(this.out, p))) ? m : null;
   }
 
   // Writes the output directory as a function of the state. Returns the files removed.
