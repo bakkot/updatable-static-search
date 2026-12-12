@@ -1,0 +1,172 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { Indexer, type InputDoc } from '../src/build/indexer.ts';
+import { SearchIndex } from '../src/client/search.ts';
+import { matches, parseQuery, resolveFieldValue, type FieldFilter } from '../src/query.ts';
+import { tokenize } from '../src/tokenizer.ts';
+import { fsFetch, rng, tmpDir } from './helpers.ts';
+
+// a small vocabulary with a skewed distribution, so there are dense, sparse and inline lists
+const WORDS = ['the', 'spec', 'stage', 'shadow', 'dom', 'array', 'prototype', 'at', 'decorators', 'decorated',
+  'decoration', 'temporal', 'xylophone', 'tc39', 'user', 'don', 't', 'is', 'of', 'a'];
+const AUTHORS = ['alice', 'bob', 'carol', 'dave'];
+
+function makeText(r: () => number): string {
+  const n = 1 + Math.floor(r() * 8);
+  const out: string[] = [];
+  for (let i = 0; i < n; i++) {
+    const w = WORDS[Math.floor(WORDS.length * r() ** 2)];
+    const sep = [' ', ' ', ' ', '.', "'", ', '][Math.floor(r() * 6)];
+    out.push(r() < 0.1 ? w.toUpperCase() : w, sep);
+  }
+  return out.join('').trim();
+}
+
+const QUERIES = [
+  'the', 'spec', 'the spec', '"the spec"', 'spec the', '"spec the"', 'stage 3', 'xylophone', 'shadow dom',
+  '"shadow dom"', 'Array.prototype.at', 'array prototype at', "don't", '@user', '#tc39', 'decorat*', 'deco*',
+  '"the decorat"*', 'author:alice', 'author:bo the', 'author:nobody', 'the after:2021-01-01', 'spec before:2020-06',
+  'the during:2020-03', 'author:carol during:2020', 'a of is the', 'temporal temporal', 'nonexistent', 'the nonexistent',
+];
+
+test('search matches brute force through updates, flushes and merges', async () => {
+  const dir = tmpDir('e2e');
+  const out = path.join(dir, 'out');
+  const indexer = new Indexer(path.join(dir, 'state.db'), out, {
+    bucketBits: 3, dictBlockBytes: 64, inlineBytes: 4, chunkBytes: 16, packBytes: 48,
+    recentMaxDocs: 40, recentMaxBytes: 1e9, mergeFactor: 3,
+  });
+  const r = rng(42);
+  const live = new Map<string, InputDoc>();
+  let nextKey = 0;
+  let ts = Date.UTC(2020, 0, 1);
+  const makeDoc = (key: string, at: number): InputDoc => {
+    const author = AUTHORS[Math.floor(r() * AUTHORS.length)];
+    return { key, ts: at, text: makeText(r), fields: { author: { value: `@${author}:example.org`, aliases: [author] } }, payload: { key } };
+  };
+
+  let index: SearchIndex | null = null;
+  let sawFlush = false;
+  let sawMerge = false;
+  for (let round = 0; round < 25; round++) {
+    // a batch: mostly new documents, with ties, some edits and deletes of old ones
+    const batch: InputDoc[] = [];
+    const n = round === 0 ? 150 : Math.floor(r() * 30);
+    for (let i = 0; i < n; i++) {
+      if (r() < 0.7) ts += Math.floor(r() * 3 * 86400_000);
+      const d = makeDoc(String(nextKey++), ts);
+      batch.push(d);
+    }
+    const keys = [...live.keys()];
+    for (let i = 0; i < 3 && keys.length > 0; i++) {
+      const k = keys[Math.floor(r() * keys.length)];
+      const edited = { ...makeDoc(k, live.get(k)!.ts) };
+      batch.push(edited);
+    }
+    indexer.upsert(batch);
+    for (const d of batch) live.set(d.key!, d);
+    if (round > 0) {
+      const del = keys.filter(() => r() < 0.02);
+      indexer.delete(del);
+      for (const k of del) live.delete(k);
+    }
+    const res = indexer.publish();
+    sawFlush ||= res.flushed;
+    sawMerge ||= res.merged > 0;
+
+    if (index == null) index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+    // with the old manifest, queries still work: they see the old version, or reload on a 404
+    let stale = 0;
+    for (const query of QUERIES) {
+      const p = await index.search(query, { limit: 3 });
+      stale += p.stats.manifestReloads;
+    }
+    void stale;
+    await index.reload();
+
+    const ids = new Map<string, number>();
+    for (const row of indexer.db.prepare('select id, key from docs').iterate()) ids.set(String(row.key), Number(row.id));
+    const fieldValues: [string, string[]][] = AUTHORS.map(a => [`@${a}:example.org`, [a]]);
+
+    for (const query of QUERIES) {
+      const q = parseQuery(query, ['author']);
+      const fv = new Map<FieldFilter, Set<string>>(q.fields.map(f => [f, new Set(resolveFieldValue(fieldValues, f.value))]));
+      const expected = [...live.values()]
+        .filter(d => matches(q, { ts: d.ts, tokens: tokenize(d.text), fields: { author: [(d.fields!.author as { value: string }).value] } }, fv))
+        .map(d => ids.get(d.key!)!)
+        .sort((a, b) => a - b);
+      for (const order of ['newest', 'oldest'] as const) {
+        const want = order === 'newest' ? [...expected].reverse() : expected;
+        const got: number[] = [];
+        let cursor: number | null = null;
+        for (let page = 0; page < 100; page++) {
+          const p = await index.search(query, { order, limit: 7, cursor });
+          got.push(...p.results.map(x => x.id));
+          for (const x of p.results) assert.equal((x.payload as { key: string }).key, [...ids].find(([, id]) => id === x.id)![0]);
+          cursor = p.cursor;
+          if (cursor == null) break;
+        }
+        assert.deepEqual(got, want, `round ${round}, query ${JSON.stringify(query)}, ${order}`);
+      }
+    }
+  }
+  assert.ok(sawFlush, 'flushed');
+  assert.ok(sawMerge, 'merged');
+
+  // every published file is referenced by the manifest
+  const manifest = JSON.parse(fs.readFileSync(path.join(out, 'manifest.json'), 'utf8'));
+  assert.deepEqual(fs.readdirSync(path.join(out, 'seg')).sort(), manifest.segments.map((s: { path: string }) => s.path.slice(4)).sort());
+  indexer.close();
+});
+
+test('a client whose files were compacted away reloads the manifest and resumes', async () => {
+  const dir = tmpDir('reload');
+  const out = path.join(dir, 'out');
+  const indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 10, mergeFactor: 2, bucketBits: 2 });
+  let ts = 1_600_000_000_000;
+  const add = (n: number, word: string) => {
+    const docs: InputDoc[] = [];
+    for (let i = 0; i < n; i++) docs.push({ ts: ts++, text: `${word} ${i}` });
+    indexer.upsert(docs);
+    return indexer.publish();
+  };
+  add(10, 'apple');
+  const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+  const first = await index.search('apple', { limit: 4 });
+  assert.deepEqual(first.results.map(r => r.text), ['apple 9', 'apple 8', 'apple 7', 'apple 6']);
+  // flush and merge: the segment the client knows is replaced
+  const res = add(10, 'banana');
+  assert.ok(res.merged > 0 && res.removedFiles.length > 0);
+  // the next page needs a document bucket it hasn't fetched, which is gone
+  const second = await index.search('apple', { limit: 4, cursor: first.cursor });
+  assert.equal(second.stats.manifestReloads, 1);
+  assert.deepEqual(second.results.map(r => r.text), ['apple 5', 'apple 4', 'apple 3', 'apple 2']);
+  assert.deepEqual((await index.search('banana', { limit: 2 })).results.map(r => r.text), ['banana 9', 'banana 8']);
+  indexer.close();
+});
+
+test('edits and deletions of documents in old segments are not found by their old text', async () => {
+  const dir = tmpDir('edit');
+  const out = path.join(dir, 'out');
+  const indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 5 });
+  const docs: InputDoc[] = [];
+  for (let i = 0; i < 20; i++) docs.push({ key: `k${i}`, ts: 1000 + i, text: i === 3 ? 'oldword common' : i === 4 ? 'doomed common' : `common ${i}` });
+  indexer.upsert(docs);
+  indexer.publish();
+  indexer.upsert([{ key: 'k3', ts: 1003, text: 'newword common' }]);
+  indexer.delete(['k4']);
+  const { manifest } = indexer.publish();
+  assert.deepEqual(manifest.segments[0].dead, [3, 4]);
+  const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+  assert.deepEqual((await index.search('oldword')).results, []);
+  assert.deepEqual((await index.search('doomed')).results, []);
+  assert.deepEqual((await index.search('newword')).results.map(r => r.id), [3]);
+  const all = (await index.search('common', { order: 'oldest' })).results.map(r => r.id);
+  assert.deepEqual(all, [0, 1, 2, 3, ...Array.from({ length: 15 }, (_, i) => i + 5)]);
+  // unchanged upserts change nothing
+  assert.deepEqual(indexer.upsert([{ key: 'k3', ts: 1003, text: 'newword common' }]), { added: 0, updated: 0, unchanged: 1 });
+  indexer.close();
+});

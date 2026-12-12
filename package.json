@@ -1,0 +1,20 @@
+{
+  "name": "static-search",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Static full-text search for large, growing collections of short documents",
+  "engines": {
+    "node": ">=23.6"
+  },
+  "scripts": {
+    "test": "node --test 'test/**/*.test.ts'",
+    "typecheck": "tsc --noEmit",
+    "build:client": "esbuild src/client/browser.ts --bundle --format=esm --outfile=dist/search-client.js"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
+  }
+}

@@ -1,0 +1,519 @@
+// The search client: evaluates queries against a published index, fetching only the blocks it needs.
+//
+// Evaluation, for one page of results:
+// 1. Look up every query term in every segment's dictionary (one block per term per segment, all in
+//    parallel, along with the recent segment and anything else that doesn't depend on them). Rare
+//    terms' postings are stored inline, so their lookup is complete.
+// 2. Walk the id space in windows, in result order. Each window is bounded by chunks of the "lead"
+//    clause (the one with fewest remaining postings): its candidates are exactly known. Chunks of the
+//    other clauses are fetched only if they can contain a candidate; those that will very likely be
+//    needed are fetched speculatively alongside the lead's chunks, saving a round trip.
+// 3. Check surviving candidates against the document store, in order, until the page is full. The
+//    store is authoritative: this is where phrases, date ranges and (for safety) every other part of
+//    the query are checked. Stale postings of edited or deleted documents are dropped earlier, by the
+//    segments' dead lists.
+//
+// Results are ordered by id (which is timestamp order). Directions are handled uniformly with
+// "keys": key = id when newest first, -id when oldest first, and windows walk keys downwards.
+
+import { ByteReader, decoder } from '../bytes.ts';
+import {
+  bucketName, decodeDictBlock, decodePostings, decodeTsIndex, fieldTerm,
+  type ChunkRef, type DictEntry, type DocTuple, type FieldValues, type Manifest, type SegmentInfo,
+} from '../format.ts';
+import { matches, parseQuery, resolveFieldValue, QueryError, type FieldFilter, type ParsedQuery } from '../query.ts';
+import { tokenize } from '../tokenizer.ts';
+import { Fetcher, NotFoundError, type FetchFn, type FetchLogEntry } from './fetcher.ts';
+
+export { QueryError, NotFoundError };
+
+export interface SearchOptions {
+  order?: 'newest' | 'oldest';
+  limit?: number;
+  // the id of the last result of the previous page
+  cursor?: number | null;
+}
+
+export interface Result {
+  id: number;
+  ts: number;
+  text: string;
+  fields: Record<string, string[]>;
+  payload: unknown;
+}
+
+export interface SearchStats {
+  requests: number;
+  bytes: number;
+  ms: number;
+  candidatesChecked: number;
+  candidatesRejected: number;
+  manifestReloads: number;
+}
+
+export interface SearchPage {
+  results: Result[];
+  // pass as `cursor` to get the next page; null if there are no more results. (A full page always has
+  // a cursor, so the next page may be empty.)
+  cursor: number | null;
+  stats: SearchStats;
+}
+
+export interface OpenOptions {
+  fetch?: FetchFn;
+  maxConcurrent?: number;
+}
+
+interface Seg {
+  info: SegmentInfo;
+  dead: Set<number>;
+  dictCache: Map<number, Promise<Map<string, DictEntry>>>;
+  sortedTerms: Map<number, string[]>;
+}
+
+interface Chunk {
+  seg: Seg;
+  hiKey: number;
+  loKey: number;
+  count: number;
+  ref: ChunkRef | null;
+  // descending, dead ids removed; null until loaded
+  keys: number[] | null;
+}
+
+interface List {
+  seg: Seg;
+  chunks: Chunk[];
+}
+
+interface ClauseLists {
+  lists: List[];
+}
+
+interface RecentDoc {
+  tuple: DocTuple;
+  tokens: string[];
+}
+
+interface Candidate {
+  key: number;
+  seg: Seg | null; // null: from the recent segment, already checked
+  doc: DocTuple | null;
+}
+
+const MAX_WINDOW_CHUNKS = 16;
+
+export class SearchIndex {
+  readonly fetcher: Fetcher;
+  manifest!: Manifest;
+  private segs: Seg[] = [];
+  private recent: Promise<RecentDoc[]> = Promise.resolve([]);
+  private segByPath = new Map<string, Seg>();
+
+  private constructor(fetcher: Fetcher) {
+    this.fetcher = fetcher;
+  }
+
+  static async open(baseUrl: string, opts: OpenOptions = {}): Promise<SearchIndex> {
+    const idx = new SearchIndex(new Fetcher(baseUrl, opts.fetch, opts.maxConcurrent));
+    await idx.reload();
+    return idx;
+  }
+
+  // Fetches the current manifest. Called automatically when a file of the old one has gone.
+  async reload(): Promise<void> {
+    const m = await this.fetcher.fresh<Manifest>('manifest.json');
+    this.manifest = m;
+    const segByPath = new Map<string, Seg>();
+    this.segs = m.segments.map(info => {
+      const old = this.segByPath.get(info.path);
+      // segments are immutable, so cached blocks stay valid; only the dead list changes
+      const seg: Seg = old != null
+        ? { ...old, info, dead: new Set(info.dead) }
+        : { info, dead: new Set(info.dead), dictCache: new Map(), sortedTerms: new Map() };
+      segByPath.set(info.path, seg);
+      return seg;
+    });
+    this.segByPath = segByPath;
+    const recentPath = m.recent;
+    this.recent = recentPath == null
+      ? Promise.resolve([])
+      : this.fetcher.json<{ docs: DocTuple[] }>(recentPath).then(r => r.docs.map(tuple => ({ tuple, tokens: tokenize(tuple[2]) })));
+    // don't let an unobserved failure here be an unhandled rejection; search() will see it
+    this.recent.catch(() => {});
+  }
+
+  get fieldNames(): string[] {
+    return Object.keys(this.manifest.fields);
+  }
+
+  async fieldValues(field: string): Promise<[string, string[]][]> {
+    const p = this.manifest.fields[field];
+    if (p == null) return [];
+    return (await this.fetcher.json<FieldValues>(p)).values;
+  }
+
+  parse(query: string): ParsedQuery {
+    return parseQuery(query, this.fieldNames);
+  }
+
+  async search(query: string, opts: SearchOptions = {}): Promise<SearchPage> {
+    const q = this.parse(query);
+    const logStart = this.fetcher.log.length;
+    const t0 = globalThis.performance?.now() ?? Date.now();
+    let reloads = 0;
+    for (;;) {
+      try {
+        const page = await this.evaluate(q, opts);
+        const log = this.fetcher.log.slice(logStart);
+        page.stats.requests = log.length;
+        page.stats.bytes = log.reduce((a, e) => a + e.bytes, 0);
+        page.stats.ms = (globalThis.performance?.now() ?? Date.now()) - t0;
+        page.stats.manifestReloads = reloads;
+        return page;
+      } catch (e) {
+        // the index was republished and a file we wanted was removed: start again from the cursor
+        if (e instanceof NotFoundError && reloads < 3) {
+          reloads++;
+          await this.reload();
+          continue;
+        }
+        throw e;
+      }
+    }
+  }
+
+  requestLog(): FetchLogEntry[] {
+    return this.fetcher.log;
+  }
+
+  // ---- dictionary ----
+
+  private dictBlock(seg: Seg, i: number): Promise<Map<string, DictEntry>> {
+    let p = seg.dictCache.get(i);
+    if (p == null) {
+      p = this.fetcher.bin(`${seg.info.path}/t${i}.bin`).then(buf => {
+        const entries = decodeDictBlock(buf);
+        seg.sortedTerms.set(i, entries.map(e => e.term));
+        return new Map(entries.map(e => [e.term, e]));
+      });
+      p.catch(() => seg.dictCache.delete(i));
+      seg.dictCache.set(i, p);
+    }
+    return p;
+  }
+
+  private async lookup(seg: Seg, term: string, prefix: boolean): Promise<DictEntry[]> {
+    const dict = seg.info.dict;
+    // last block whose first term is <= term
+    let lo = 0;
+    let hi = dict.length;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (dict[mid] <= term) lo = mid;
+      else hi = mid;
+    }
+    if (!prefix) {
+      const e = (await this.dictBlock(seg, lo)).get(term);
+      return e == null ? [] : [e];
+    }
+    const blocks = [lo];
+    for (let i = lo + 1; i < dict.length && dict[i].startsWith(term); i++) blocks.push(i);
+    const maps = await Promise.all(blocks.map(i => this.dictBlock(seg, i)));
+    const out: DictEntry[] = [];
+    for (const m of maps) {
+      for (const [t, e] of m) if (t.startsWith(term)) out.push(e);
+    }
+    return out;
+  }
+
+  // ---- postings ----
+
+  private makeList(seg: Seg, e: DictEntry, keyOf: (id: number) => number, newest: boolean): List {
+    let chunks: Chunk[];
+    if (e.ids != null) {
+      const ids = e.ids.filter(id => !seg.dead.has(id));
+      const keys = newest ? ids : ids.map(keyOf).reverse();
+      chunks = keys.length === 0 ? [] : [{ seg, hiKey: keys[0], loKey: keys[keys.length - 1], count: keys.length, ref: null, keys }];
+    } else {
+      chunks = e.chunks!.map(c => ({
+        seg,
+        hiKey: newest ? c.maxId : -c.minId,
+        loKey: newest ? c.minId : -c.maxId,
+        count: c.count,
+        ref: c,
+        keys: null,
+      }));
+      if (!newest) chunks.reverse();
+    }
+    return { seg, chunks };
+  }
+
+  private async loadChunk(c: Chunk, newest: boolean): Promise<void> {
+    if (c.keys != null) return;
+    const ref = c.ref!;
+    const pack = await this.fetcher.bin(`${c.seg.info.path}/p${ref.pack}.bin`);
+    const ids = decodePostings(new ByteReader(pack, ref.offset, ref.offset + ref.length), ref.count).filter(id => !c.seg.dead.has(id));
+    c.keys = newest ? ids : ids.map(id => -id).reverse();
+  }
+
+  // ---- documents ----
+
+  private docCache = new Map<string, Promise<Map<number, DocTuple>>>();
+
+  private bucket(seg: Seg, id: number): Promise<Map<number, DocTuple>> {
+    const p = `${seg.info.path}/${bucketName(id >> this.manifest.bucketBits)}`;
+    let r = this.docCache.get(p);
+    if (r == null) {
+      r = this.fetcher.bin(p).then(buf => new Map((JSON.parse(decoder.decode(buf)) as DocTuple[]).map(d => [d[0], d])));
+      r.catch(() => this.docCache.delete(p));
+      this.docCache.set(p, r);
+    }
+    return r;
+  }
+
+  // ---- evaluation ----
+
+  private async evaluate(q: ParsedQuery, opts: SearchOptions): Promise<SearchPage> {
+    const newest = (opts.order ?? 'newest') === 'newest';
+    const limit = opts.limit ?? 25;
+    const keyOf = (id: number) => (newest ? id : -id);
+    const segs = this.segs;
+    const stats: SearchStats = { requests: 0, bytes: 0, ms: 0, candidatesChecked: 0, candidatesRejected: 0, manifestReloads: 0 };
+
+    // field filters resolve to sets of values
+    const fieldValues = new Map<FieldFilter, Set<string>>();
+    const resolving = Promise.all(q.fields.map(async f => {
+      const values = await this.fieldValues(f.field);
+      fieldValues.set(f, new Set(resolveFieldValue(values, f.value)));
+    }));
+
+    // each clause is a union of posting lists, across segments and (for prefixes and fields) terms
+    const listsFor = async (terms: string[], prefix: boolean): Promise<ClauseLists> => {
+      const lists: List[] = [];
+      await Promise.all(segs.map(async seg => {
+        for (const entries of await Promise.all(terms.map(t => this.lookup(seg, t, prefix)))) {
+          for (const e of entries) lists.push(this.makeList(seg, e, keyOf, newest));
+        }
+      }));
+      return { lists };
+    };
+    const clausePromises: Promise<ClauseLists>[] = [
+      ...q.clauses.map(c => listsFor([c.token], c.prefix)),
+      ...q.fields.map(async f => {
+        await resolving;
+        return listsFor([...fieldValues.get(f)!].map(v => fieldTerm(f.field, v)), false);
+      }),
+    ];
+
+    // date filters bound the ids in each segment, via its timestamp index
+    const segBounds = new Map<Seg, [number, number] | null>();
+    const bounding = q.after == null && q.before == null ? [] : segs.map(async seg => {
+      const index = decodeTsIndex(await this.fetcher.bin(`${seg.info.path}/ts.bin`));
+      const after = q.after ?? -Infinity;
+      const before = q.before ?? Infinity;
+      const bits = this.manifest.bucketBits;
+      let min = Infinity;
+      let max = -Infinity;
+      for (const [b, minTs, maxTs] of index) {
+        if (maxTs >= after && minTs < before) {
+          min = Math.min(min, b * 2 ** bits);
+          max = Math.max(max, (b + 1) * 2 ** bits - 1);
+        }
+      }
+      segBounds.set(seg, min <= max ? [min, max] : null);
+    });
+
+    const [clauses, recentDocs] = await Promise.all([Promise.all(clausePromises), this.recent, ...bounding, resolving]);
+
+    const recentMatches: Candidate[] = [];
+    for (const d of recentDocs) {
+      if (matches(q, { ts: d.tuple[1], tokens: d.tokens, fields: d.tuple[3] }, fieldValues)) {
+        recentMatches.push({ key: keyOf(d.tuple[0]), seg: null, doc: d.tuple });
+      }
+    }
+    recentMatches.sort((a, b) => b.key - a.key);
+
+    // key range allowed by the date filters
+    let loBound = -Infinity;
+    let hiBound = Infinity;
+    if (bounding.length > 0) {
+      let min = Infinity;
+      let max = -Infinity;
+      for (const b of segBounds.values()) {
+        if (b != null) {
+          min = Math.min(min, b[0]);
+          max = Math.max(max, b[1]);
+        }
+      }
+      for (const c of recentMatches) {
+        min = Math.min(min, c.doc![0]);
+        max = Math.max(max, c.doc![0]);
+      }
+      if (min > max) return { results: [], cursor: null, stats };
+      [loBound, hiBound] = newest ? [min, max] : [-max, -min];
+    }
+    const inSegBounds = (seg: Seg, key: number) => {
+      if (bounding.length === 0) return true;
+      const b = segBounds.get(seg);
+      const id = keyOf(key);
+      return b != null && id >= b[0] && id <= b[1];
+    };
+
+    const startKey = opts.cursor == null ? Infinity : keyOf(opts.cursor);
+    let hi = Math.min(startKey, hiBound + 1);
+    const results: Result[] = [];
+    let recentPos = 0;
+    while (recentPos < recentMatches.length && recentMatches[recentPos].key >= hi) recentPos++;
+    // segments can only contribute if every clause has postings in some segment
+    const segPossible = clauses.every(c => c.lists.some(l => l.chunks.length > 0));
+    let windowChunks = 1;
+    let acceptRate = 1;
+
+    while (results.length < limit && hi > loBound) {
+      let lo = -Infinity;
+      let candidates: Candidate[] = [];
+
+      if (segPossible) {
+        const remaining = (c: ClauseLists) => {
+          let n = 0;
+          for (const l of c.lists) for (const ch of l.chunks) if (ch.loKey < hi) n += ch.count;
+          return n;
+        };
+        const order = clauses.map(c => ({ c, n: remaining(c) })).sort((a, b) => a.n - b.n);
+        const lead = order[0].c;
+        if (order[0].n > 0) {
+          // take the next few chunks of each of the lead's lists; the window is where they're all complete
+          const selected: Chunk[] = [];
+          for (const list of lead.lists) {
+            let i = 0;
+            while (i < list.chunks.length && list.chunks[i].loKey >= hi) i++;
+            const j = Math.min(i + windowChunks, list.chunks.length);
+            for (let k = i; k < j; k++) selected.push(list.chunks[k]);
+            if (j > i && j < list.chunks.length) lo = Math.max(lo, list.chunks[j - 1].loKey);
+          }
+          lo = Math.max(lo, loBound);
+          const others = order.slice(1).map(o => o.c);
+
+          // speculatively fetch other clauses' chunks which will probably contain candidates
+          let spanHi = -Infinity;
+          let spanLo = Infinity;
+          let expected = 0;
+          for (const c of selected) {
+            spanHi = Math.max(spanHi, Math.min(c.hiKey, hi - 1));
+            spanLo = Math.min(spanLo, Math.max(c.loKey, lo));
+            const width = c.hiKey - c.loKey + 1;
+            const overlap = Math.max(0, Math.min(c.hiKey, hi - 1) - Math.max(c.loKey, lo) + 1);
+            expected += c.count * (overlap / width);
+          }
+          const spanWidth = Math.max(1, spanHi - spanLo + 1);
+          const speculative: Chunk[] = [];
+          for (const c of others) {
+            for (const l of c.lists) {
+              for (const ch of l.chunks) {
+                if (ch.keys != null || ch.hiKey < spanLo || ch.loKey > spanHi) continue;
+                const overlap = Math.min(ch.hiKey, spanHi) - Math.max(ch.loKey, spanLo) + 1;
+                if (expected * (overlap / spanWidth) >= 2) speculative.push(ch);
+              }
+            }
+          }
+          await Promise.all([...selected, ...speculative].map(c => this.loadChunk(c, newest)));
+
+          // the lead's candidates in the window
+          const seen = new Map<number, Seg>();
+          for (const c of selected) {
+            for (const k of c.keys!) {
+              if (k < hi && k >= lo && inSegBounds(c.seg, k)) seen.set(k, c.seg);
+            }
+          }
+          candidates = [...seen].map(([key, seg]) => ({ key, seg, doc: null }));
+          candidates.sort((a, b) => b.key - a.key);
+
+          // fetch the other clauses' chunks which could contain a candidate
+          const hasCandidateIn = (c: Chunk) => {
+            // candidates are descending: find the first with key <= c.hiKey
+            let a = 0;
+            let b = candidates.length;
+            while (a < b) {
+              const m = (a + b) >> 1;
+              if (candidates[m].key > c.hiKey) a = m + 1;
+              else b = m;
+            }
+            return a < candidates.length && candidates[a].key >= c.loKey;
+          };
+          const needed: Chunk[] = [];
+          for (const c of others) {
+            for (const l of c.lists) for (const ch of l.chunks) if (ch.keys == null && hasCandidateIn(ch)) needed.push(ch);
+          }
+          await Promise.all(needed.map(c => this.loadChunk(c, newest)));
+
+          // intersect
+          for (const c of others) {
+            if (candidates.length === 0) break;
+            const present = new Set<number>();
+            for (const l of c.lists) {
+              for (const ch of l.chunks) {
+                if (ch.keys == null || ch.hiKey < lo || ch.loKey >= hi) continue;
+                for (const k of ch.keys) present.add(k);
+              }
+            }
+            candidates = candidates.filter(x => present.has(x.key));
+          }
+        }
+      }
+
+      // merge in the recent segment's matches
+      const merged: Candidate[] = [];
+      let i = 0;
+      while (i < candidates.length || (recentPos < recentMatches.length && recentMatches[recentPos].key >= lo)) {
+        const r = recentPos < recentMatches.length && recentMatches[recentPos].key >= lo ? recentMatches[recentPos] : null;
+        if (r != null && (i >= candidates.length || r.key > candidates[i].key)) {
+          merged.push(r);
+          recentPos++;
+        } else {
+          merged.push(candidates[i++]);
+        }
+      }
+
+      // check candidates against the document store, in order, fetching documents in batches
+      let pos = 0;
+      while (pos < merged.length && results.length < limit) {
+        const want = Math.min(500, Math.ceil((limit - results.length) / Math.max(acceptRate, 0.02)));
+        const toFetch = new Set<Promise<Map<number, DocTuple>>>();
+        for (let j = pos; j < merged.length && j < pos + want; j++) {
+          const c = merged[j];
+          if (c.doc == null) toFetch.add(this.bucket(c.seg!, keyOf(c.key)));
+        }
+        await Promise.all(toFetch);
+        let checked = 0;
+        let accepted = 0;
+        for (; pos < merged.length && results.length < limit; pos++) {
+          const c = merged[pos];
+          let doc = c.doc;
+          if (doc == null) {
+            const p = this.docCache.get(`${c.seg!.info.path}/${bucketName(keyOf(c.key) >> this.manifest.bucketBits)}`);
+            if (p == null) break; // not fetched yet
+            const bucket = await p;
+            doc = bucket.get(keyOf(c.key)) ?? null;
+            checked++;
+            stats.candidatesChecked++;
+            if (doc == null || !matches(q, { ts: doc[1], tokens: tokenize(doc[2]), fields: doc[3] }, fieldValues)) {
+              stats.candidatesRejected++;
+              continue;
+            }
+            accepted++;
+          }
+          results.push({ id: doc[0], ts: doc[1], text: doc[2], fields: doc[3], payload: doc[4] });
+        }
+        if (checked > 0) acceptRate = Math.max(0.02, accepted / checked);
+      }
+
+      if (lo === -Infinity) break;
+      hi = lo;
+      windowChunks = Math.min(windowChunks * 2, MAX_WINDOW_CHUNKS);
+    }
+
+    const cursor = results.length >= limit ? results[results.length - 1].id : null;
+    return { results, cursor, stats };
+  }
+}
