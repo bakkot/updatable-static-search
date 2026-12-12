@@ -15,9 +15,8 @@
 //    the query are checked. Stale postings of edited or deleted documents are dropped earlier, by the
 //    segments' dead lists.
 //
-// Pages are selected in id order: a page holds the first `limit` matches after the cursor in id
-// order (ids follow arrival, which is nearly timestamp order), and its cursor is the last of them
-// in id order. Within a page, results are then sorted by timestamp.
+// Results are in id order, which is the order documents were first added (by timestamp within one
+// upsert): newest first means highest id first. A page's cursor is its last result's id.
 
 import { ByteReader, decoder } from '../bytes.ts';
 import {
@@ -41,8 +40,7 @@ export interface SearchOptions {
   /** Results per page, from 1; default 25. */
   limit?: number;
   /**
-   * For the next page: the previous page's `cursor`, unchanged, with the same query and order. (Not
-   * the id of its last displayed result, which may differ: see `SearchPage.cursor`.)
+   * For the next page: the previous page's `cursor`, with the same query and order.
    */
   cursor?: number | null;
   /**
@@ -75,13 +73,15 @@ export interface SearchStats {
 }
 
 export interface SearchPage {
-  /** Sorted by timestamp (ties by id), in the requested order. */
+  /**
+   * In the order documents were first added (newest first means added last), which is timestamp
+   * order if they were added in timestamp order.
+   */
   results: Result[];
   /**
    * Pass as `cursor`, with the same query and order, for the next page; null if there are no more
-   * results. A full page always has a cursor, so the next page may be empty. Pages are chosen in id
-   * order and then sorted by timestamp, so this is the id of the page's last result in id order,
-   * which is usually but not always its last result.
+   * results. It's the last result's id. A full page always has a cursor, so the next page may be
+   * empty.
    */
   cursor: number | null;
   stats: SearchStats;
@@ -535,12 +535,7 @@ export class SearchIndex {
       signal?.throwIfAborted();
     }
 
-    // the cursor is a position in id order...
     const cursor = results.length >= limit ? results[results.length - 1].id : null;
-    // ... but within a page, sort by timestamp, in case a late arrival or an edited timestamp put a
-    // document out of timestamp order (ids follow arrival); across pages, order is by id
-    const dir = newest ? -1 : 1;
-    results.sort((a, b) => dir * (a.ts - b.ts || a.id - b.id));
     return { results, cursor, stats };
   }
 }
