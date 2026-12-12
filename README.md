@@ -61,8 +61,10 @@ try {
       key: '$event-id',            // identity in the source, to edit or delete it later
       ts: 1796740455565,           // ms since the epoch
       text: 'Array.prototype.at is stage 4',
+      // searchable by `author:bakkot` (or `author:@bakkot:matrix.org`); optional
       fields: { author: { value: '@bakkot:matrix.org', aliases: ['bakkot'] } },
-      payload: { url: '2026-12-01#L42' },   // anything JSON; returned with results
+      // not searchable: anything JSON, returned with each result, for displaying it; optional
+      payload: { url: '2026-12-01#L42' },
     },
   ]);
   indexer.delete(['$other-event-id']);
@@ -71,6 +73,12 @@ try {
   indexer.close();
 }
 ```
+
+`fields` are for filtering: each field's values are indexed, so a query can say `author:bakkot`.
+A field can have several values, given as strings or as `{ value, aliases }`. A query matches a
+value by any of its aliases (an exact match if there is one, otherwise by prefix), so the value can be a stable id while people
+search by name. `payload` is for display: it isn't indexed or searched, just stored and handed back
+with each result (a link to the message, say). Both are returned with results.
 
 Call `upsert`/`delete`/`publish` as often as you like. Re-upserting an unchanged document **with the
 same key** is a no-op, and a publish that changes nothing rewrites nothing but the manifest's
