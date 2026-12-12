@@ -71,12 +71,16 @@ indexer.delete(['$other-event-id']);
 indexer.publish();   // writes a new version of site/search/
 ```
 
-`facets` are for filtering: each facet's values are indexed, so a query can say `author:bakkot`.
-A facet can have several values, given as strings or as `{ value, aliases }`. A query matches a
-value by any of its aliases (an exact match if there is one, otherwise by prefix), so the value can
-be a stable id while people search by name. `payload` is for display: it isn't indexed or searched,
-just stored and handed back with each result (a link to the message, say). Both are returned with
-results.
+`facets` is for filtering: an object whose keys are facet names (here `author`) and whose
+values are the document's value for that facet, or an array of several. A query `name:x` keeps the
+documents with a matching value for facet `name`. Each value is either a string, or
+`{ value, aliases }`: a query matches a value by the value itself or any of its aliases (an exact
+match if there is one, otherwise by prefix), so the value can be a stable id (`@bakkot:matrix.org`)
+while people search by name (`author:bakkot`). Facet names are lowercase letters, digits and `_`,
+starting with a letter (`after`, `before` and `during` are reserved for dates).
+
+`payload` is for display: it isn't indexed or searched, just stored and handed back with each result
+(a link to the message, say). Results also include the document's facet values (without aliases).
 
 Call `upsert`/`delete`/`publish` as often as you like. Re-upserting an unchanged document **with the
 same key** is a no-op, and a publish that changes nothing rewrites nothing but the manifest's
@@ -107,8 +111,7 @@ document's place; date filters still use the real timestamps. The client sorts e
 timestamp, so this only shows across page boundaries. This suits sources which arrive in roughly
 chronological order, like a chat log; pagination returns every match exactly once either way.
 
-Facet names are lowercase letters, digits and `_`, starting with a letter (`after`, `before` and
-`during` are reserved). A facet's published values and aliases are those of live documents: an alias
+A facet's published values and aliases are those of live documents: an alias
 goes away when the last document giving it is edited or deleted. A facet stays known once published,
 even with no values left, so `author:bob` never turns into a text search.
 
