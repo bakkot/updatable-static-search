@@ -49,6 +49,8 @@ for (const commonWords of [0, 5, 1000]) test(`search matches brute force through
   };
 
   let index: SearchIndex | null = null;
+  // a client with a tiny cache, which keeps almost nothing between requests
+  let small: SearchIndex | null = null;
   let sawFlush = false;
   let sawMerge = false;
   for (let round = 0; round < 25; round++) {
@@ -86,6 +88,8 @@ for (const commonWords of [0, 5, 1000]) test(`search matches brute force through
     }
     void stale;
     await index.reload();
+    if (small == null) small = await SearchIndex.open('mem:/', { fetch: fsFetch(out), cacheBytes: 500, logLimit: 3 });
+    else await small.reload();
 
     const ids = new Map<string, number>();
     for (const row of indexer.db.prepare('select id, key from docs').iterate()) ids.set(String(row.key), Number(row.id));
@@ -110,6 +114,11 @@ for (const commonWords of [0, 5, 1000]) test(`search matches brute force through
           if (cursor == null) break;
         }
         assert.deepEqual(got, want, `round ${round}, query ${JSON.stringify(query)}, ${order}`);
+        if (round % 5 === 0) {
+          const first = await small.search(query, { order, limit: 7 });
+          assert.deepEqual(first.results.map(x => x.id), want.slice(0, 7), `small cache: round ${round}, query ${JSON.stringify(query)}, ${order}`);
+          assert.ok(small.requestLog().length <= 3);
+        }
       }
     }
   }
@@ -274,5 +283,42 @@ test('late arrivals and timestamp-changing edits are found, in id order', async 
   }
   assert.deepEqual((await index.search('word after:1970-01-01 before:1970-01-01')).results, []);
   assert.deepEqual((await index.search('moved')).results.map(r => r.ts), [10_000]);
+  indexer.close();
+});
+
+test('the client cache stays within its budget and forgets segments which are gone', async () => {
+  const dir = tmpDir('cache');
+  const out = path.join(dir, 'out');
+  const indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 50, mergeFactor: 2, bucketBits: 2 });
+  let ts = 0;
+  const add = (n: number) => {
+    const docs: InputDoc[] = [];
+    for (let i = 0; i < n; i++) docs.push({ ts: ts++, text: `common w${ts} ${ts % 7 === 0 ? 'seven' : ''}` });
+    indexer.upsert(docs);
+    return indexer.publish();
+  };
+  add(50);
+  add(50);
+  const budget = 20_000;
+  const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out), cacheBytes: budget });
+  const cache = (index as unknown as { cache: { size: number; get(k: string): unknown } }).cache;
+  for (let i = 0; i < 100; i += 3) await index.search(`w${i}`);
+  await index.search('common', { limit: 100 });
+  assert.ok(cache.size <= budget, `${cache.size}`);
+  assert.equal((await index.search('seven', { limit: 100 })).results.length, 14);
+  const before = index.manifest.segments.map(s => s.path);
+  assert.ok(before.some(p => cache.get(`${p}/t0.bin`) != null));
+  // merge the two segments into one
+  add(50);
+  add(50);
+  await index.reload();
+  assert.ok(before.every(p => !index.manifest.segments.some(s => s.path === p)));
+  assert.ok(before.every(p => cache.get(`${p}/t0.bin`) == null));
+  assert.equal((await index.search('seven', { limit: 100 })).results.length, 28);
+
+  // an aborted search stops
+  const ac = new AbortController();
+  ac.abort(new Error('superseded'));
+  await assert.rejects(index.search('common', { signal: ac.signal }), /superseded/);
   indexer.close();
 });

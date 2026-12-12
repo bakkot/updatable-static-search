@@ -25,6 +25,7 @@ import {
 } from '../format.ts';
 import { matches, parseQuery, resolveFieldValue, QueryError, type FieldFilter, type ParsedQuery } from '../query.ts';
 import { tokenize } from '../tokenizer.ts';
+import { ByteLru } from './lru.ts';
 import { Fetcher, NotFoundError, type FetchFn, type FetchLogEntry } from './fetcher.ts';
 
 export { QueryError, NotFoundError };
@@ -34,6 +35,9 @@ export interface SearchOptions {
   limit?: number;
   // the id of the last result of the previous page
   cursor?: number | null;
+  // stops the search (with the signal's reason) when aborted, e.g. when the user has typed more;
+  // requests other searches share are not cancelled
+  signal?: AbortSignal;
 }
 
 export interface Result {
@@ -64,13 +68,18 @@ export interface SearchPage {
 export interface OpenOptions {
   fetch?: FetchFn;
   maxConcurrent?: number;
+  // roughly how much memory to use for cached index files (default 64 MB)
+  cacheBytes?: number;
+  // how many entries of the request log to keep (default 1000)
+  logLimit?: number;
 }
+
+// parsed dictionary blocks and documents take a few times the memory of their bytes
+const PARSED_SIZE_FACTOR = 3;
 
 interface Seg {
   info: SegmentInfo;
   dead: Set<number>;
-  dictCache: Map<number, Promise<Map<string, DictEntry>>>;
-  sortedTerms: Map<number, string[]>;
 }
 
 interface Chunk {
@@ -111,13 +120,16 @@ export class SearchIndex {
   private segs: Seg[] = [];
   private recent: Promise<RecentDoc[]> = Promise.resolve([]);
   private segByPath = new Map<string, Seg>();
+  // dictionary blocks, posting packs, document buckets and timestamp indexes, by path
+  private cache: ByteLru<Promise<unknown>>;
 
-  private constructor(fetcher: Fetcher) {
+  private constructor(fetcher: Fetcher, cacheBytes: number) {
     this.fetcher = fetcher;
+    this.cache = new ByteLru(cacheBytes);
   }
 
   static async open(baseUrl: string, opts: OpenOptions = {}): Promise<SearchIndex> {
-    const idx = new SearchIndex(new Fetcher(baseUrl, opts.fetch, opts.maxConcurrent));
+    const idx = new SearchIndex(new Fetcher(baseUrl, opts.fetch, opts.maxConcurrent, opts.logLimit), opts.cacheBytes ?? 64 * 1024 * 1024);
     await idx.reload();
     return idx;
   }
@@ -130,13 +142,13 @@ export class SearchIndex {
     this.segs = m.segments.map(info => {
       const old = this.segByPath.get(info.path);
       // segments are immutable, so cached blocks stay valid; only the dead list changes
-      const seg: Seg = old != null
-        ? { ...old, info, dead: new Set(info.dead) }
-        : { info, dead: new Set(info.dead), dictCache: new Map(), sortedTerms: new Map() };
+      const seg: Seg = old != null && old.info.dead.length === info.dead.length ? old : { info, dead: new Set(info.dead) };
       segByPath.set(info.path, seg);
       return seg;
     });
     this.segByPath = segByPath;
+    // forget the files of segments which are gone
+    this.cache.deleteWhere(key => !segByPath.has(key.slice(0, key.lastIndexOf('/'))));
     const recent = m.recent;
     this.recent = recent == null
       ? Promise.resolve([])
@@ -161,15 +173,15 @@ export class SearchIndex {
 
   async search(query: string, opts: SearchOptions = {}): Promise<SearchPage> {
     const q = this.parse(query);
-    const logStart = this.fetcher.log.length;
+    const startRequests = this.fetcher.requests;
+    const startBytes = this.fetcher.bytes;
     const t0 = globalThis.performance?.now() ?? Date.now();
     let reloads = 0;
     for (;;) {
       try {
         const page = await this.evaluate(q, opts);
-        const log = this.fetcher.log.slice(logStart);
-        page.stats.requests = log.length;
-        page.stats.bytes = log.reduce((a, e) => a + e.bytes, 0);
+        page.stats.requests = this.fetcher.requests - startRequests;
+        page.stats.bytes = this.fetcher.bytes - startBytes;
         page.stats.ms = (globalThis.performance?.now() ?? Date.now()) - t0;
         page.stats.manifestReloads = reloads;
         return page;
@@ -191,18 +203,24 @@ export class SearchIndex {
 
   // ---- dictionary ----
 
-  private dictBlock(seg: Seg, i: number): Promise<Map<string, DictEntry>> {
-    let p = seg.dictCache.get(i);
+  // a file, through the cache: `parse` makes what's cached from its bytes, and `factor` estimates its size
+  private file<T>(path: string, factor: number, parse: (buf: Uint8Array) => T): Promise<T> {
+    let p = this.cache.get(path) as Promise<T> | undefined;
     if (p == null) {
-      p = this.fetcher.bin(`${seg.info.path}/t${i}.bin`).then(buf => {
-        const entries = decodeDictBlock(buf);
-        seg.sortedTerms.set(i, entries.map(e => e.term));
-        return new Map(entries.map(e => [e.term, e]));
+      const loaded = p = this.fetcher.bin(path).then(buf => {
+        const value = parse(buf);
+        // (after this promise is in the cache)
+        queueMicrotask(() => this.cache.resize(path, loaded, Math.max(1, buf.length * factor)));
+        return value;
       });
-      p.catch(() => seg.dictCache.delete(i));
-      seg.dictCache.set(i, p);
+      loaded.catch(() => this.cache.delete(path, loaded));
+      this.cache.set(path, loaded);
     }
     return p;
+  }
+
+  private dictBlock(seg: Seg, i: number): Promise<Map<string, DictEntry>> {
+    return this.file(`${seg.info.path}/t${i}.bin`, PARSED_SIZE_FACTOR, buf => new Map(decodeDictBlock(buf).map(e => [e.term, e])));
   }
 
   private async lookup(seg: Seg, term: string, prefix: boolean): Promise<DictEntry[]> {
@@ -256,24 +274,19 @@ export class SearchIndex {
   private async loadChunk(c: Chunk, newest: boolean): Promise<void> {
     if (c.keys != null) return;
     const ref = c.ref!;
-    const pack = await this.fetcher.bin(`${c.seg.info.path}/p${ref.pack}.bin`);
+    const pack = await this.file(`${c.seg.info.path}/p${ref.pack}.bin`, 1, buf => buf);
     const ids = decodePostings(new ByteReader(pack, ref.offset, ref.offset + ref.length), ref.count).filter(id => !c.seg.dead.has(id));
     c.keys = newest ? ids : ids.map(id => -id).reverse();
   }
 
   // ---- documents ----
 
-  private docCache = new Map<string, Promise<Map<number, DocTuple>>>();
+  private bucketPath(seg: Seg, id: number): string {
+    return `${seg.info.path}/${bucketName(id >> this.manifest.bucketBits)}`;
+  }
 
   private bucket(seg: Seg, id: number): Promise<Map<number, DocTuple>> {
-    const p = `${seg.info.path}/${bucketName(id >> this.manifest.bucketBits)}`;
-    let r = this.docCache.get(p);
-    if (r == null) {
-      r = this.fetcher.bin(p).then(buf => new Map((JSON.parse(decoder.decode(buf)) as DocTuple[]).map(d => [d[0], d])));
-      r.catch(() => this.docCache.delete(p));
-      this.docCache.set(p, r);
-    }
-    return r;
+    return this.file(this.bucketPath(seg, id), PARSED_SIZE_FACTOR, buf => new Map((JSON.parse(decoder.decode(buf)) as DocTuple[]).map(d => [d[0], d])));
   }
 
   // ---- evaluation ----
@@ -338,7 +351,7 @@ export class SearchIndex {
     // date filters bound the ids in each segment, via its timestamp index
     const segBounds = new Map<Seg, [number, number] | null>();
     const bounding = q.after == null && q.before == null ? [] : segs.map(async seg => {
-      const index = decodeTsIndex(await this.fetcher.bin(`${seg.info.path}/ts.bin`));
+      const index = await this.file(`${seg.info.path}/ts.bin`, PARSED_SIZE_FACTOR, decodeTsIndex);
       const after = q.after ?? -Infinity;
       const before = q.before ?? Infinity;
       const bits = this.manifest.tsGroupBits;
@@ -508,20 +521,24 @@ export class SearchIndex {
       let pos = 0;
       while (pos < merged.length && results.length < limit) {
         const want = Math.min(500, Math.ceil((limit - results.length) / Math.max(acceptRate, 0.02)));
-        const toFetch = new Set<Promise<Map<number, DocTuple>>>();
+        // (held here, so that they stay available however the cache evicts)
+        const batch = new Map<string, Promise<Map<number, DocTuple>>>();
         for (let j = pos; j < merged.length && j < pos + want; j++) {
           const c = merged[j];
-          if (c.doc == null) toFetch.add(this.bucket(c.seg!, keyOf(c.key)));
+          if (c.doc != null) continue;
+          const p = this.bucketPath(c.seg!, keyOf(c.key));
+          if (!batch.has(p)) batch.set(p, this.bucket(c.seg!, keyOf(c.key)));
         }
-        await Promise.all(toFetch);
+        await Promise.all(batch.values());
+        opts.signal?.throwIfAborted();
         let checked = 0;
         let accepted = 0;
         for (; pos < merged.length && results.length < limit; pos++) {
           const c = merged[pos];
           let doc = c.doc;
           if (doc == null) {
-            const p = this.docCache.get(`${c.seg!.info.path}/${bucketName(keyOf(c.key) >> this.manifest.bucketBits)}`);
-            if (p == null) break; // not fetched yet
+            const p = batch.get(this.bucketPath(c.seg!, keyOf(c.key)));
+            if (p == null) break; // not in this batch
             const bucket = await p;
             doc = bucket.get(keyOf(c.key)) ?? null;
             checked++;
@@ -540,6 +557,7 @@ export class SearchIndex {
       if (lo === -Infinity) break;
       hi = lo;
       windowChunks = Math.min(windowChunks * 2, MAX_WINDOW_CHUNKS);
+      opts.signal?.throwIfAborted();
     }
 
     const cursor = results.length >= limit ? results[results.length - 1].id : null;

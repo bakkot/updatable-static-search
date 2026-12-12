@@ -48,7 +48,7 @@ export async function measure(dir: string, query: string, warm: boolean, opts: {
   // chain length: with a fixed latency and unlimited bandwidth, a request's depth is one more than
   // that of the deepest request which finished before it started
   const chainRun = async () => {
-    const idx = await SearchIndex.open('mem:/', { fetch: simulatedFetch(dir, 30, Infinity) });
+    const idx = await SearchIndex.open('mem:/', { fetch: simulatedFetch(dir, 30, Infinity), logLimit: Infinity });
     if (warm) await idx.search('zzzzzzzz'); // load the recent segment
     const n = idx.fetcher.log.length;
     await idx.search(query, opts);
@@ -57,7 +57,7 @@ export async function measure(dir: string, query: string, warm: boolean, opts: {
   const chain = await chainRun();
   const fetch = simulatedFetch(dir, 40, 10e6 / 8 / 1000);
   const t0 = performance.now();
-  const idx = await SearchIndex.open('mem:/', { fetch });
+  const idx = await SearchIndex.open('mem:/', { fetch, logLimit: Infinity });
   if (warm) await idx.search('zzzzzzzz');
   const before = idx.fetcher.log.length;
   const t1 = performance.now();

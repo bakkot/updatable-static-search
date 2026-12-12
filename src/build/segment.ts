@@ -26,8 +26,10 @@ export interface SegmentOptions {
   packBytes: number;
   // index bigrams of this many of the segment's most frequent words...
   commonWords: number;
-  // ... among those in at least this many documents
+  // ... among those in at least this many documents, or this fraction of the segment's documents if
+  // that's fewer (so that small segments index bigrams of the same words as large ones)
   commonMinDf: number;
+  commonMinFraction: number;
 }
 
 export const DEFAULT_SEGMENT_OPTIONS: SegmentOptions = {
@@ -37,9 +39,14 @@ export const DEFAULT_SEGMENT_OPTIONS: SegmentOptions = {
   inlineBytes: 48,
   chunkBytes: 8 * 1024,
   packBytes: 16 * 1024,
-  commonWords: 1000,
+  commonWords: 2000,
   commonMinDf: 100,
+  commonMinFraction: 0.005,
 };
+
+export function commonThreshold(docs: number, opts: SegmentOptions): number {
+  return Math.max(2, Math.min(opts.commonMinDf, Math.ceil(docs * opts.commonMinFraction)));
+}
 
 export function compress(buf: Uint8Array | string): Buffer {
   return zlib.deflateRawSync(buf, { level: 9 });
@@ -85,8 +92,9 @@ export function writeSegment(root: string, docs: DocTuple[], opts: SegmentOption
       for (const v of values) add(fieldTerm(field, v), id);
     }
   }
+  const minDf = commonThreshold(docs.length, opts);
   const common = new Set(
-    [...postings].filter(([t, ids]) => t.charCodeAt(0) > 2 && ids.length >= opts.commonMinDf)
+    [...postings].filter(([t, ids]) => t.charCodeAt(0) > 2 && ids.length >= minDf)
       .sort((a, b) => b[1].length - a[1].length || (a[0] < b[0] ? -1 : 1))
       .slice(0, opts.commonWords)
       .map(([t]) => t),
