@@ -6,6 +6,8 @@ Built for [matrix-archive-bot](https://github.com/bakkot/matrix-archive-bot). On
 
 Requires Node 24+ to build (it uses `node:sqlite` and `using`); the client runs in any modern browser (it uses `fetch` and `DecompressionStream`).
 
+**Warning**: vibecoded. I had a hand in the design but the code is almost pure LLM output, as is most of this readme. Sorry.
+
 ## Usage
 
 ```sh
