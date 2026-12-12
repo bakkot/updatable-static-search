@@ -5,13 +5,10 @@ served as plain static files. A build tool keeps the index in a local SQLite dat
 it incrementally; a small browser client (16 KB minified, no wasm) answers queries by fetching only
 the blocks it needs, mostly in parallel.
 
-Built for [matrix-archive-bot](https://github.com/bakkot/matrix-archive-bot)'s chat archives, and
-evaluated against its current FTS5 + sql.js-httpvfs setup on the same data. In brief: typical queries
-take 3 round trips with the manifest cached (0.15–0.3 s at 40 ms latency, vs 15–60 sequential
-requests and 0.7–2.7 s), the index is 23% of the size, a typical update pushes under 1 KB (vs
-~17 KB), and results were identical for every query tested (in both orders; FTS5 restricted to the
-message text, as bare words here don't match sender names). See [EVALUATION.md](EVALUATION.md) for
-the numbers.
+Built for [matrix-archive-bot](https://github.com/bakkot/matrix-archive-bot)'s chat archives. On
+an archive of 1.08 million chat messages, the published index is 83 MB, a typical query takes 3 round
+trips once the manifest is loaded (0.15–0.3 s at 40 ms latency), and a typical update, published
+with git, pushes under 1 KB. See [EVALUATION.md](EVALUATION.md) for measurements.
 
 No runtime dependencies. Requires Node 23.6+ to build (it uses `node:sqlite` and runs TypeScript
 directly); the client runs in any modern browser (it uses `fetch` and `DecompressionStream`).
@@ -148,10 +145,10 @@ know (after an upgrade, update the client too).
 ### In matrix-archive-bot
 
 `eval/` shows the mapping: `toDoc` in `eval/common.ts` turns a row into a document, and
-`eval/replay.ts` does incremental updates. To replace `render-sql.js`:
+`eval/replay.ts` does incremental updates. To index a room:
 
-- For each day whose search signature changed (as now), compute each event's row with `rowFor` and
-  upsert it as `toDoc` does:
+- For each day whose search signature changed, compute each event's row with `rowFor` and upsert it
+  as `toDoc` does:
 
   ```ts
   indexer.upsert([{
@@ -167,9 +164,9 @@ know (after an upgrade, update the client too).
   skipped, so re-upserting a whole day is cheap. Then `publish()` once per room.
 - Keep each room's state database (e.g. under `state/`, outside `logs/docs/`) along with the
   published `_indexes/ROOM/`; losing the database means rebuilding the room from scratch.
-- On the search page, `SearchIndex.open('../_indexes/ROOM/')` replaces the sql.js-httpvfs worker; the
-  results carry the payload for building links as `renderEvent` does now.
-- Bare words no longer match sender names (FTS5 searched both columns); use `author:`.
+- On the search page, open the room's index with `SearchIndex.open('../_indexes/ROOM/')`; results
+  carry the payload for building links to messages, as `renderEvent` does.
+- Bare words match message text only; senders are found with `author:`.
 
 ## Design
 
@@ -264,7 +261,7 @@ segment's members, and field aliases with a count of the live documents giving e
 - `src/client/`: the client.
 - `test/`: unit tests, and randomized end-to-end tests against brute force through updates, edits,
   deletions, flushes and merges. `test/package/`: a smoke test of the built package.
-- `eval/`: the evaluation against matrix-archive-bot's data and FTS5 setup (see EVALUATION.md).
+- `eval/`: the evaluation on matrix-archive-bot's data (see below, and EVALUATION.md).
 
 ```sh
 npm test            # tests
@@ -272,6 +269,23 @@ npm run typecheck
 npm run build       # dist/: JS and type declarations, and dist/search-client.min.js for browsers
 npm run test:dist   # builds, then tests the built package as a consumer would import it
 ```
+
+## Comparison to FTS5 + sql.js-httpvfs
+
+matrix-archive-bot's original search is an SQLite FTS5 database per room, queried in the browser
+by SQLite compiled to wasm (sql.js-httpvfs) reading the database file with range requests. On the
+same data ([EVALUATION.md](EVALUATION.md) has the details):
+
+| | FTS5 + sql.js-httpvfs | static-search |
+|---|---|---|
+| Size, all 35 rooms | 447.5 MB | 105.1 MB |
+| Typical query, index already opened | 15–60 sequential requests, 0.7–2.7 s | 3 round trips, 0.15–0.3 s |
+| Typical query, nothing loaded | 2.3–4.5 s (incl. 1.3 MB of wasm) | 0.25–0.4 s (incl. 16 KB of JS) |
+| Slowest query tested | over 60 s | 0.5–0.6 s |
+| Typical update push (5-minute batch, busy day) | 16.8 KB | 0.9 KB |
+
+Results were identical for every query tested, in both orders, with FTS5 restricted to the message
+text: FTS5 also matched bare words against sender names, which here is `author:` instead.
 
 ### Running the evaluation
 
