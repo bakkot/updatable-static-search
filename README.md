@@ -29,23 +29,27 @@ indexer.upsert([
     key: '$event-id',
     ts: 1796740455565,           // ms since the epoch
     text: 'Array.prototype.at is stage 4',
-    // searchable by `author:bakkot` (or `author:@bakkot:matrix.org`); optional
-    facets: { author: { value: '@bakkot:matrix.org', aliases: ['bakkot'] } },
+    // searchable by `author:@bakkot:matrix.org` (or `author:bakkot`, with the alias below); optional
+    facets: { author: '@bakkot:matrix.org' },
     // not searchable: anything JSON, returned with each result, for displaying it; optional
     payload: { url: '2026-12-01#L42' },
   },
 ]);
+// other names to search for a facet value by
+indexer.setAliases('author', '@bakkot:matrix.org', ['bakkot']);
 indexer.delete(['$other-event-id']);
 indexer.publish();   // writes a new version of site/search/ to disk
 ```
 
 The `Indexer` constructor takes an optional third argument of tuning options, such as how many new documents to collect before indexing them (see `IndexerOptions`). The defaults should suit most uses.
 
-`facets` is for filtering: an object whose keys are facet names (here `author`) and whose values are the document's value for that facet, or an array of several. A query `name:x` matches the documents with a matching value for facet `name`. Each value is either a string, or `{ value, aliases }`: a query matches a value by the value itself or any of its aliases (an exact match if there is one, otherwise by prefix), so the value can be a stable id (`@bakkot:matrix.org`) while people search by name (`author:bakkot`). Facet names are lowercase letters, digits and `_`, starting with a letter (`after`, `before` and `during` are reserved for dates). To resolve queries involving a facet the client downloads and caches the list of all of that facet's values and their aliases, so facets suit things with a modest number of distinct values, like authors or channel names.
+`facets` is for filtering: an object whose keys are facet names (here `author`) and whose values are the document's value for that facet, or an array of values if it has several (a message in several channels, say). A query `name:x` matches the documents with a matching value (or alias for that value, see below) for facet `name`; if no value or alias matches exactly, it matches values or aliases that start with `x`. To resolve queries involving a facet the client downloads and caches the list of all of that facet's values and their aliases, so facets should be used for things with a modest number of distinct values, like authors or channel names. Facet names must match `[a-z][a-z0-9_]*` and cannot be `before`, `during`, or `after`.
 
-`payload` is for display: it isn't indexed or searched, just stored and handed back with each result (a link to the message, say). Results also include the document's facet values (without aliases).
+Aliases are other names for a facet value, for example the display names associated with a stable user identifier. `setAliases(facet, value, aliases)` replaces a value's aliases; if you just want to add one, look up current aliases with `getAliases(facet, value)` and then append and set.
 
-Call `upsert`/`delete`/`publish` as often as you like. Upserting a document whose key already exists replaces that document, or does nothing if it's unchanged, and a publish with nothing new does nothing. A document without a key is always added as a new one, so if you may add the same document again (re-reading a day's log, say), give it a stable key of your own (e.g. day and line number).
+`payload` is for values that are not searchable but should be associated with each result (a link to the message, say). Results also include the document's facet values (without aliases).
+
+Upserting a document whose key already exists replaces that document, or does nothing if it's unchanged, and a publish with nothing new does nothing. Upserting a document without a key creates a new one.
 
 Edited and deleted documents stop matching at once, but their old text stays in published segment files until the segment is rewritten: when over a quarter of it is obsolete (`maxDeadFraction`), when it is merged, or on `publish({ purge: true })`, which rewrites every segment holding obsolete text. If you want to ensure deleted things become inaccessible you'll need to purge (and also rewrite git history and any other caches, of course).
 
@@ -64,21 +68,17 @@ import { SearchIndex } from './search-client.min.js';
 
 const index = await SearchIndex.open('./search/');
 const query = 'author:bakkot "array prototype" after:2024';
-const options = { order: 'newest', limit: 25 };
-const page = await index.search(query, options);
-for (const r of page.results) console.log(r.ts, r.text, r.payload);
-if (page.cursor !== null) {
-  // the next page: the same query and order, and the cursor as returned
-  const next = await index.search(query, { ...options, cursor: page.cursor });
-  // (a full page always has a cursor, so the next page may be empty)
-}
+let cursor = null;
+do {
+  const page = await index.search(query, { order: 'newest', limit: 25, cursor });
+  for (const r of page.results) console.log(r.ts, r.text, r.payload);
+  cursor = page.cursor;   // null when there are no more results
+} while (cursor !== null);
 ```
 
 Results come in the order documents were first added (by timestamp, among documents added in the same `upsert` call).
 
-To get the next page, pass the previous page's `cursor` along with the same query and options. Documents added in between don't shift the pages.
-
-`search` also takes a `signal` (an `AbortSignal`), to abandon a search that's no longer wanted. `SearchIndex.open` takes `cacheBytes`, roughly how much memory to use for caching (default 64 MB), and `maxConcurrent`, how many requests to have in flight at once (default 32). An invalid query throws a `QueryError`.
+`search` also takes a `signal` (an `AbortSignal`), to cancel a search that's no longer wanted. `SearchIndex.open` takes `cacheBytes`, roughly how much memory to use for caching (default 64 MB), and `maxConcurrent`, how many requests to have in flight at once (default 32). An invalid query throws a `QueryError`.
 
 Query syntax:
 
@@ -94,7 +94,7 @@ Query syntax:
 
 All parts must match. Matching ignores case, accents on Latin, Greek and Cyrillic letters, and punctuation around words. Chinese and Japanese text isn't split into words, so a search finds only whole runs of characters between spaces or punctuation.
 
-If the index is republished while someone is searching it, the client picks up the new version by itself. After upgrading this library, rebuild indexes and update the client together: a client refuses an index in a format it doesn't know.
+If the index is republished while someone is searching it, the client picks up the new version by itself. If you update this library and rebuild indexes you will need to also update the client.
 
 ## Design
 
@@ -112,7 +112,7 @@ seg/<hash>/            an immutable indexed segment:
   ts.bin                 timestamp range of each group of 1024 ids (by default)
 ```
 
-All `.bin` files are deflate-compressed (`DecompressionStream` decompresses them in the browser).
+All `.bin` files are deflate-compressed.
 
 **Dictionary.** Each segment's terms, sorted and front-coded, in ~8 KB blocks. The manifest records where each block starts, so looking up a term takes one fetch per segment, and all lookups happen in parallel. An entry holds the term's document count and either its postings, if they're small (as most are), or a list of posting chunks with their id ranges.
 

@@ -41,12 +41,13 @@ for (const commonWords of [0, 5, 1000]) test(`search matches brute force through
     recentMaxDocs: 40, recentMaxBytes: 1e9, mergeFactor: 3, commonWords, commonMinDf: 2,
   });
   const r = rng(42 + commonWords);
+  for (const a of AUTHORS) indexer.setAliases('author', `@${a}:example.org`, [a]);
   const live = new Map<string, InputDoc>();
   let nextKey = 0;
   let ts = Date.UTC(2020, 0, 1);
   const makeDoc = (key: string, at: number): InputDoc => {
     const author = AUTHORS[Math.floor(r() * AUTHORS.length)];
-    return { key, ts: at, text: makeText(r), facets: { author: { value: `@${author}:example.org`, aliases: [author] } }, payload: { key } };
+    return { key, ts: at, text: makeText(r), facets: { author: `@${author}:example.org` }, payload: { key } };
   };
 
   let index: SearchIndex | null = null;
@@ -103,7 +104,7 @@ for (const commonWords of [0, 5, 1000]) test(`search matches brute force through
       const q = parseQuery(query, ['author']);
       const fv = new Map<FacetFilter, Set<string>>(q.facets.map(f => [f, new Set(resolveFacetValue(facetValues, f.value))]));
       const expected = [...live.values()]
-        .filter(d => matches(q, { ts: d.ts, tokens: tokenize(d.text), facets: { author: [(d.facets!.author as { value: string }).value] } }, fv))
+        .filter(d => matches(q, { ts: d.ts, tokens: tokenize(d.text), facets: { author: [d.facets!.author as string] } }, fv))
         .map(d => ids.get(d.key!)!)
         .sort((a, b) => a - b);
       for (const order of ['newest', 'oldest'] as const) {
@@ -217,49 +218,64 @@ test('a recent segment newer than the manifest makes the client reload the manif
   indexer.close();
 });
 
-test('facet values and aliases follow the live documents', async () => {
+test('facet values follow the live documents; aliases are set separately', async () => {
   const dir = tmpDir('aliases');
   const out = path.join(dir, 'out');
   const indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 3 });
   assert.throws(() => indexer.upsert([{ ts: 0, text: 'x', facets: { before: 'x' } }]), /bad facet name/);
   assert.throws(() => indexer.upsert([{ ts: 0, text: 'x', facets: { User: 'x' } }]), /bad facet name/);
-  const author = (value: string, ...aliases: string[]) => ({ author: { value, aliases } });
+  assert.throws(() => indexer.setAliases('during', 'x', ['y']), /bad facet name/);
   indexer.upsert([
-    { key: 'a', ts: 1, text: 'hello', facets: author('bob') },
-    { key: 'b', ts: 2, text: 'hello', facets: author('bobby', 'robert') },
-    { key: 'c', ts: 3, text: 'hello', facets: author('carol', 'cc') },
-    { key: 'd', ts: 4, text: 'hello', facets: author('carol', 'cc') },
+    { key: 'a', ts: 1, text: 'hello', facets: { author: 'bob' } },
+    { key: 'b', ts: 2, text: 'hello', facets: { author: 'bobby' } },
+    { key: 'c', ts: 3, text: 'hello', facets: { author: 'carol' } },
+    { key: 'd', ts: 4, text: 'hello', facets: { author: ['carol', 'carol'] } },
     { key: 'e', ts: 5, text: 'hello', facets: { room_2: 'lobby' } },
   ]);
+  indexer.setAliases('author', 'bobby', ['robert']);
+  // duplicates and the value itself are dropped
+  indexer.setAliases('author', 'carol', ['cc', 'carol', 'cc', 'c2']);
+  // a value no document has yet
+  indexer.setAliases('author', 'dave', ['dd']);
+  assert.deepEqual(indexer.getAliases('author', 'carol'), ['c2', 'cc']);
+  assert.deepEqual(indexer.getAliases('author', 'dave'), ['dd']);
+  assert.deepEqual(indexer.getAliases('author', 'nobody'), []);
   indexer.publish();
   const values = async () => {
     const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
     return Object.fromEntries(await Promise.all(index.facetNames.map(async f => [f, await index.facetValues(f)])));
   };
   assert.deepEqual(await values(), {
-    author: [['bob', []], ['bobby', ['robert']], ['carol', ['cc']]],
+    author: [['bob', []], ['bobby', ['robert']], ['carol', ['c2', 'cc']]],
     room_2: [['lobby', []]],
   });
   const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
   assert.deepEqual((await index.search('room_2:lobby')).results.map(r => r.id), [4]);
   assert.deepEqual((await index.search('author:bob')).results.map(r => r.id), [0]);
+  assert.deepEqual((await index.search('author:cc', { order: 'oldest' })).results.map(r => r.id), [2, 3]);
 
-  // deleting the only document by bob makes author:bob find bobby; an alias-only edit is an edit;
-  // an alias stays while any live document gives it; a facet with no values left is still a facet
+  // deleting the only document by bob makes author:bob find bobby; setting aliases replaces them;
+  // a value's aliases appear once a document has it; a facet with no values left is still a facet
   indexer.delete(['a', 'e']);
-  indexer.upsert([{ key: 'f', ts: 6, text: 'room_2 lobby' }]);
-  assert.deepEqual(indexer.upsert([{ key: 'b', ts: 2, text: 'hello', facets: author('bobby', 'rob') }]).updated, 1);
-  indexer.upsert([{ key: 'c', ts: 3, text: 'hello', facets: author('carol') }]);
+  indexer.upsert([{ key: 'f', ts: 6, text: 'room_2 lobby' }, { key: 'g', ts: 7, text: 'hello', facets: { author: 'dave' } }]);
+  indexer.setAliases('author', 'bobby', [...indexer.getAliases('author', 'bobby'), 'rob']);
+  indexer.setAliases('author', 'carol', ['cc']);
   indexer.publish();
-  assert.deepEqual(await values(), { author: [['bobby', ['rob']], ['carol', ['cc']]], room_2: [] });
+  assert.deepEqual(await values(), { author: [['bobby', ['rob', 'robert']], ['carol', ['cc']], ['dave', ['dd']]], room_2: [] });
   const fresh = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
   assert.deepEqual((await fresh.search('author:bob')).results.map(r => r.id), [1]);
+  assert.deepEqual((await fresh.search('author:dd')).results.map(r => r.id), [6]);
   assert.deepEqual((await fresh.search('room_2:lobby')).results, []);
   assert.deepEqual((await fresh.search('"room_2 lobby"')).results.map(r => r.id), [5]);
 
-  indexer.upsert([{ key: 'd', ts: 4, text: 'hello', facets: author('carol') }]);
+  // a change of aliases alone is published; an unchanged one publishes nothing new
+  indexer.setAliases('author', 'carol', []);
   indexer.publish();
-  assert.deepEqual(await values(), { author: [['bobby', ['rob']], ['carol', []]], room_2: [] });
+  assert.deepEqual(await values(), { author: [['bobby', ['rob', 'robert']], ['carol', []], ['dave', ['dd']]], room_2: [] });
+  const manifest = fs.readFileSync(path.join(out, 'manifest.json'), 'utf8');
+  indexer.setAliases('author', 'carol', ['carol']);
+  indexer.publish();
+  assert.equal(fs.readFileSync(path.join(out, 'manifest.json'), 'utf8'), manifest);
   indexer.close();
 });
 

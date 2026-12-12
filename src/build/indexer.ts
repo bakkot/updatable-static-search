@@ -27,8 +27,6 @@ import { FORMAT, type DocTuple, type Manifest, type SegmentInfo, type Versioned 
 
 export { DEFAULT_OPTIONS, OPTION_NAMES, validateIndexerOptions, type IndexerOptions } from './options.ts';
 
-export type FacetInput = string | { value: string; aliases?: string[] };
-
 export interface InputDoc {
   /**
    * The document's identity, unique within the index, used to edit or delete it later. Upserting a
@@ -42,12 +40,11 @@ export interface InputDoc {
   ts: number;
   text: string;
   /**
-   * Facets, for filtering: each value is indexed as a term (e.g. `author:<value>`), and its aliases are
-   * published so the client can resolve partial or alternate names to values. Facet names are
+   * Facets, for filtering: each value is indexed as a term (e.g. `author:<value>`). Facet names are
    * lowercase letters, digits and `_`, starting with a letter; `after`, `before` and `during` are
-   * reserved.
+   * reserved. Other names for a value are set with `setAliases`.
    */
-  facets?: Record<string, FacetInput | FacetInput[]>;
+  facets?: Record<string, string | string[]>;
   /** Anything JSON-serializable, returned with results. */
   payload?: unknown;
 }
@@ -97,7 +94,6 @@ interface KeyRow {
   hash: string | null;
   doc: string | null;
   seg: string | null;
-  aliases: string | null;
 }
 
 // a version of a document, with its hash
@@ -106,17 +102,27 @@ interface Version {
   hash: string;
 }
 
+// a document as stored in the state database: JSON [text, facets, payload]
+type DocJson = [text: string, facets: Record<string, string[]>, payload: unknown];
+
+function checkFacetName(name: string): void {
+  if (!FACET_NAME_RE.test(name) || RESERVED_FACET_NAMES.includes(name)) throw new Error(`bad facet name "${name}"`);
+}
+
 function prepareStatements(db: DatabaseSync) {
   const s = (sql: string): StatementSync => db.prepare(sql);
   return {
-    byKey: s('select id, ts, hash, doc, seg, aliases from docs where key = ?'),
+    byKey: s('select id, ts, hash, doc, seg from docs where key = ?'),
     saveVersion: s('insert or ignore into versions (id, hash, ts, doc) values (?, ?, ?, ?)'),
-    insert: s('insert into docs (id, key, ts, hash, doc, seg, aliases) values (?, ?, ?, ?, ?, null, ?)'),
-    update: s('update docs set ts = ?, hash = ?, doc = ?, seg = null, aliases = ? where id = ?'),
-    remove: s('update docs set hash = null, doc = null, seg = null, aliases = null where id = ?'),
-    aliasInc: s('insert into aliases (facet, value, alias, n) values (?, ?, ?, 1) on conflict do update set n = n + 1 returning n'),
-    aliasDec: s('update aliases set n = n - 1 where facet = ? and value = ? and alias = ? returning n'),
-    aliasDel: s('delete from aliases where facet = ? and value = ? and alias = ?'),
+    insert: s('insert into docs (id, key, ts, hash, doc, seg) values (?, ?, ?, ?, ?, null)'),
+    update: s('update docs set ts = ?, hash = ?, doc = ?, seg = null where id = ?'),
+    remove: s('update docs set hash = null, doc = null, seg = null where id = ?'),
+    valueInc: s('insert into facet_values (facet, value, n) values (?, ?, 1) on conflict do update set n = n + 1 returning n'),
+    valueDec: s('update facet_values set n = n - 1 where facet = ? and value = ? returning n'),
+    valueDel: s('delete from facet_values where facet = ? and value = ?'),
+    aliasesOf: s('select alias from aliases where facet = ? and value = ? order by alias'),
+    aliasesDel: s('delete from aliases where facet = ? and value = ?'),
+    aliasAdd: s('insert into aliases (facet, value, alias) values (?, ?, ?)'),
     addDead: s('insert or ignore into dead (seg, id) values (?, ?)'),
     deadCount: s('select count(*) as n from dead where seg = ?'),
     deadIds: s('select id from dead where seg = ? order by id'),
@@ -164,9 +170,8 @@ export class Indexer {
         -- seg: the segment holding it, or null for the recent segment
         -- doc: JSON [text, facets, payload], or null if deleted
         -- hash: identifies the version
-        -- aliases: JSON [facet, value, alias][] (a value is its own alias), or null
         create table if not exists docs (
-          id integer primary key, key text not null unique, ts integer not null, hash text, doc text, seg text, aliases text
+          id integer primary key, key text not null unique, ts integer not null, hash text, doc text, seg text
         );
         create index if not exists docs_seg on docs(seg);
         -- older versions of documents, kept while a segment holds them, so that the segment can be
@@ -184,8 +189,10 @@ export class Indexer {
         -- a hash of each mutable file last written to the output directory, to skip rewriting it
         -- (and reading it to compare)
         create table if not exists written (path text primary key, hash text not null) without rowid;
-        -- n: how many live documents give the alias
-        create table if not exists aliases (facet text, value text, alias text, n integer not null, primary key (facet, value, alias)) without rowid;
+        -- each facet value of live documents; n: how many give it
+        create table if not exists facet_values (facet text, value text, n integer not null, primary key (facet, value)) without rowid;
+        -- other names for facet values, as set by setAliases, whether or not any document has the value
+        create table if not exists aliases (facet text, value text, alias text, primary key (facet, value, alias)) without rowid;
       `);
       const stored = this.getMeta('options');
       let opts: IndexerOptions;
@@ -262,20 +269,47 @@ export class Indexer {
     this.stmts.addDead.run(row.seg, row.id);
   }
 
-  // Adds (+1) or removes (-1) a document's aliases.
-  private countAliases(json: string | null, delta: 1 | -1): void {
+  // Adds (+1) or removes (-1) a document's facet values, given its stored JSON.
+  private countValues(json: string | null, delta: 1 | -1): void {
     if (json == null) return;
-    for (const [f, v, a] of JSON.parse(json) as [string, string, string][]) {
-      if (delta > 0) {
-        if (Number((this.stmts.aliasInc.get(f, v, a) as { n: number }).n) === 1) this.setMeta('facetsChanged', '1');
-      } else {
-        const row = this.stmts.aliasDec.get(f, v, a) as { n: number } | undefined;
-        if (row != null && Number(row.n) <= 0) {
-          this.stmts.aliasDel.run(f, v, a);
-          this.setMeta('facetsChanged', '1');
+    const facets = (JSON.parse(json) as DocJson)[1];
+    for (const [f, values] of Object.entries(facets)) {
+      for (const v of values) {
+        if (delta > 0) {
+          if (Number((this.stmts.valueInc.get(f, v) as { n: number }).n) === 1) this.setMeta('facetsChanged', '1');
+        } else {
+          const row = this.stmts.valueDec.get(f, v) as { n: number } | undefined;
+          if (row != null && Number(row.n) <= 0) {
+            this.stmts.valueDel.run(f, v);
+            this.setMeta('facetsChanged', '1');
+          }
         }
       }
     }
+  }
+
+  /** The aliases of a facet value, as last set by `setAliases` (sorted), or [] if none. */
+  getAliases(facet: string, value: string): string[] {
+    return (this.stmts.aliasesOf.all(facet, value) as { alias: string }[]).map(r => r.alias);
+  }
+
+  /**
+   * Sets the other names a facet value can be searched by, replacing any it had: e.g.
+   * `setAliases('author', '@bakkot:matrix.org', ['bakkot'])` makes `author:bakkot` match documents
+   * with that author. They apply to every document with the value, now or later, and are published
+   * at the next `publish()` (only for values some document has).
+   */
+  setAliases(facet: string, value: string, aliases: string[]): void {
+    checkFacetName(facet);
+    const next = [...new Set(aliases)].filter(a => a !== value).sort();
+    this.transaction(() => {
+      const prev = this.getAliases(facet, value);
+      if (prev.length === next.length && prev.every((a, i) => a === next[i])) return;
+      this.stmts.aliasesDel.run(facet, value);
+      for (const a of next) this.stmts.aliasAdd.run(facet, value, a);
+      this.setMeta('facetsChanged', '1');
+      this.noteChange();
+    });
   }
 
   /**
@@ -293,33 +327,25 @@ export class Indexer {
       for (const [d, i] of sorted) {
         const key = keys[i];
         const facets: Record<string, string[]> = {};
-        const aliasSet = new Set<string>();
         for (const [name, input] of Object.entries(d.facets ?? {})) {
-          if (!FACET_NAME_RE.test(name) || RESERVED_FACET_NAMES.includes(name)) throw new Error(`bad facet name "${name}"`);
-          const list = Array.isArray(input) ? input : [input];
-          facets[name] = list.map(v => (typeof v === 'string' ? v : v.value));
-          for (const v of list) {
-            const value = typeof v === 'string' ? v : v.value;
-            aliasSet.add(JSON.stringify([name, value, value]));
-            if (typeof v !== 'string') for (const a of v.aliases ?? []) aliasSet.add(JSON.stringify([name, value, a]));
-          }
+          checkFacetName(name);
+          facets[name] = [...new Set(Array.isArray(input) ? input : [input])];
         }
         const json = JSON.stringify([d.text, facets, d.payload ?? null]);
-        const aliases = `[${[...aliasSet].sort().join(',')}]`;
-        const hash = sha(d.ts + '\0' + json + '\0' + aliases).slice(0, 16);
+        const hash = sha(d.ts + '\0' + json).slice(0, 16);
         const existing = this.byKey(key);
         if (existing == null) {
-          this.stmts.insert.run(nextId++, key, d.ts, hash, json, aliases);
-          this.countAliases(aliases, 1);
+          this.stmts.insert.run(nextId++, key, d.ts, hash, json);
+          this.countValues(json, 1);
           counts.added++;
         } else if (existing.hash === hash) {
           counts.unchanged++;
         } else {
-          // count the new aliases first, so that ones in both versions don't come and go
-          this.countAliases(aliases, 1);
-          this.countAliases(existing.aliases, -1);
+          // count the new values first, so that ones in both versions don't come and go
+          this.countValues(json, 1);
+          this.countValues(existing.doc, -1);
           this.retire(existing);
-          this.stmts.update.run(d.ts, hash, json, aliases, existing.id);
+          this.stmts.update.run(d.ts, hash, json, existing.id);
           counts.updated++;
         }
       }
@@ -336,7 +362,7 @@ export class Indexer {
       for (const k of keys) {
         const row = this.byKey(k);
         if (row != null && row.doc != null) {
-          this.countAliases(row.aliases, -1);
+          this.countValues(row.doc, -1);
           this.retire(row);
           this.stmts.remove.run(row.id);
           n++;
@@ -376,7 +402,7 @@ export class Indexer {
     const opts = segmentOptions(this.opts);
     const info = writeSegment(this.out, docs.map(d => d.doc), opts);
     // The same documents can make a segment identical to one still recorded: e.g. after an edit
-    // that's reverted, or that changes only aliases (which aren't in segments), every member of the
+    // that's reverted, every member of the
     // old segment has been replaced by an identical version. Then the old records go, and the
     // files stay.
     if (this.db.prepare('select 1 from segs where path = ?').get(info.path) != null) this.dropSegment(info.path);
@@ -541,12 +567,16 @@ export class Indexer {
     // meaning a facet filter
     const known = Object.keys(last ?? {});
     const byFacet = new Map<string, Map<string, string[]>>(known.map(f => [f, new Map()]));
-    for (const row of this.db.prepare('select facet, value, alias from aliases order by facet, value, alias').iterate()) {
+    const rows = this.db.prepare(`
+      select v.facet, v.value, a.alias from facet_values v left join aliases a on a.facet = v.facet and a.value = v.value
+      order by v.facet, v.value, a.alias
+    `).iterate();
+    for (const row of rows) {
       const f = row.facet as string;
       if (!byFacet.has(f)) byFacet.set(f, new Map());
       const m = byFacet.get(f)!;
       if (!m.has(row.value as string)) m.set(row.value as string, []);
-      if (row.alias !== row.value) m.get(row.value as string)!.push(row.alias as string);
+      if (row.alias != null) m.get(row.value as string)!.push(row.alias as string);
     }
     const out: Record<string, Versioned> = {};
     for (const [f, m] of byFacet) {
