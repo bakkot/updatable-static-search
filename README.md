@@ -10,7 +10,7 @@ an archive of 1.08 million chat messages, the published index is 83 MB, a typica
 trips once the manifest is loaded (0.15–0.3 s at 40 ms latency), and a typical update, published
 with git, pushes under 1 KB. See [EVALUATION.md](EVALUATION.md) for measurements.
 
-No runtime dependencies. Requires Node 23.6+ to build (it uses `node:sqlite` and runs TypeScript
+No runtime dependencies. Requires Node 24+ to build (it uses `node:sqlite`, `using`, and runs TypeScript
 directly); the client runs in any modern browser (it uses `fetch` and `DecompressionStream`).
 
 ## Usage
@@ -53,25 +53,21 @@ deletions included (e.g. commit with `git add -A` and push). If the upload isn't
 ```ts
 import { Indexer } from 'static-search/build';
 
-// the state database, and the output directory
-const indexer = new Indexer('state/search.db', 'site/search');
-try {
-  indexer.upsert([
-    {
-      key: '$event-id',            // identity in the source, to edit or delete it later
-      ts: 1796740455565,           // ms since the epoch
-      text: 'Array.prototype.at is stage 4',
-      // searchable by `author:bakkot` (or `author:@bakkot:matrix.org`); optional
-      facets: { author: { value: '@bakkot:matrix.org', aliases: ['bakkot'] } },
-      // not searchable: anything JSON, returned with each result, for displaying it; optional
-      payload: { url: '2026-12-01#L42' },
-    },
-  ]);
-  indexer.delete(['$other-event-id']);
-  indexer.publish();   // writes a new version of site/search/
-} finally {
-  indexer.close();
-}
+// the state database, and the output directory; closed at the end of the block
+using indexer = new Indexer('state/search.db', 'site/search');
+indexer.upsert([
+  {
+    key: '$event-id',            // identity in the source, to edit or delete it later
+    ts: 1796740455565,           // ms since the epoch
+    text: 'Array.prototype.at is stage 4',
+    // searchable by `author:bakkot` (or `author:@bakkot:matrix.org`); optional
+    facets: { author: { value: '@bakkot:matrix.org', aliases: ['bakkot'] } },
+    // not searchable: anything JSON, returned with each result, for displaying it; optional
+    payload: { url: '2026-12-01#L42' },
+  },
+]);
+indexer.delete(['$other-event-id']);
+indexer.publish();   // writes a new version of site/search/
 ```
 
 `facets` are for filtering: each facet's values are indexed, so a query can say `author:bakkot`.

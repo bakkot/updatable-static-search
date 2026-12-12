@@ -109,7 +109,10 @@ function prepareStatements(db: DatabaseSync) {
  * directory must be the index's own (publishing removes unreferenced entries in its `seg/` and
  * `facets/`), and the state database must not be inside it. Losing the output directory means
  * restoring it (or deleting the state database too); losing the state database means rebuilding
- * from every source document. Call `close()` when done.
+ * from every source document.
+ *
+ * An Indexer is disposable: `using indexer = new Indexer(...)` closes it at the end of the block.
+ * (Or call `close()`.)
  */
 export class Indexer {
   readonly db: DatabaseSync;
@@ -175,8 +178,16 @@ export class Indexer {
     }
   }
 
+  /** Closes the state database. Closing again does nothing. */
   close(): void {
-    this.db.close();
+    if (this.db.isOpen) this.db.close();
+  }
+
+  /** The same as `close()`, for `using`. */
+  declare [Symbol.dispose]: () => void;
+
+  static {
+    this.prototype[Symbol.dispose] = this.prototype.close;
   }
 
   private getMeta(k: string): string | null {

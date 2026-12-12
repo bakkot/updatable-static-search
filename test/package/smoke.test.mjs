@@ -23,8 +23,8 @@ function fsFetch(dir) {
 test('the built package builds an index, and both client builds search it, page by page', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'static-search-dist-'));
   const out = path.join(dir, 'site', 'search');
-  const indexer = new Indexer(path.join(dir, 'state', 'search.db'), out);
-  try {
+  {
+    using indexer = new Indexer(path.join(dir, 'state', 'search.db'), out);
     const docs = [];
     for (let i = 0; i < 30; i++) {
       docs.push({
@@ -37,8 +37,6 @@ test('the built package builds an index, and both client builds search it, page 
     }
     indexer.upsert(docs);
     indexer.publish();
-  } finally {
-    indexer.close();
   }
 
   for (const Client of [SearchIndex, bundle.SearchIndex]) {

@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Static full-text search for large, growing collections of short documents",
   "engines": {
-    "node": ">=23.6"
+    "node": ">=24"
   },
   "scripts": {
     "test": "node --test 'test/*.test.ts'",

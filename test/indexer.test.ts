@@ -97,3 +97,21 @@ test('an option given as undefined keeps the saved value', async () => {
   // the merged options must all have values
   assert.throws(() => validateIndexerOptions({ bucketBits: 6 }, true), /has no value/);
 });
+
+test('an indexer is disposable, and closing twice is harmless', () => {
+  assert.equal(Indexer.prototype[Symbol.dispose], Indexer.prototype.close);
+  const dir = tmpDir('dispose');
+  let outer: Indexer;
+  {
+    using ix = new Indexer(path.join(dir, 'state.db'), path.join(dir, 'out'));
+    outer = ix;
+    ix.upsert([{ key: 'a', ts: 1, text: 'one' }]);
+    ix.publish();
+    assert.ok(ix.db.isOpen);
+  }
+  assert.ok(!outer.db.isOpen);
+  outer.close();
+  // the database can be opened again
+  using again = new Indexer(path.join(dir, 'state.db'), path.join(dir, 'out'));
+  assert.deepEqual(again.upsert([{ key: 'a', ts: 1, text: 'one' }]), { added: 0, updated: 0, unchanged: 1 });
+});
