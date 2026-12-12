@@ -13,39 +13,6 @@ with git, pushes under 1 KB. See [EVALUATION.md](EVALUATION.md) for measurements
 No runtime dependencies. Requires Node 23.6+ to build (it uses `node:sqlite` and runs TypeScript
 directly); the client runs in any modern browser (it uses `fetch` and `DecompressionStream`).
 
-## How it fits together
-
-Three things are produced, and each needs different handling:
-
-- **The browser client**, `dist/search-client.min.js`, made once by `npm run build`. Serve it with
-  your site, alongside the page that searches.
-- **The state database** (e.g. `state/search.db`), created when you first open an `Indexer` and
-  updated by every `upsert`, `delete` and `publish`. It holds every document and a record of what's
-  been published. Keep it between runs, and don't publish it.
-- **The output directory** (e.g. `site/search/`), written by `publish`. Publish all of it as static
-  files, deletions included, and keep it between runs too. Its URL is what the client opens.
-
-The state database and the output directory are a pair. Each publish builds on both. Lose the
-output directory and you must restore it; lose the database and you must rebuild from all your
-source documents. Keep the database outside the output directory, and give the output directory to
-the index alone: publishing deletes whatever in its `seg/` and `fields/` the manifest no longer
-references.
-
-What a publish changes in the output directory:
-
-- `manifest.json`, `recent.json` and `fields/*.json` are rewritten in place. They're small, and git
-  delta-compresses them well, so a typical update pushes under a kilobyte.
-- `seg/<hash>/` directories appear when the recent documents are flushed into an indexed segment,
-  or segments are merged, and the ones they replace are deleted. A segment directory's contents
-  never change, so a host or CDN may cache `seg/` indefinitely. `manifest.json` must be revalidated
-  (the client asks for that), and the client fetches the other mutable files with a version in
-  the URL.
-
-To deploy, sync the whole output directory, deletions included (a `git add -A` and push, or
-`rsync --delete`). Upload in one step, or upload `manifest.json` last, so that a client never reads
-a manifest naming segments that aren't there yet. Deleting old segments at once is safe: a client
-still using the old manifest gets a 404, reloads the manifest and carries on.
-
 ## Usage
 
 The package isn't published. From a checkout:
@@ -67,12 +34,26 @@ site, copy `dist/search-client.min.js` next to your page and import it directly:
 </script>
 ```
 
+Using it involves three sets of files:
+
+- **The browser client**, `dist/search-client.min.js`, from `npm run build`. Serve it with your site.
+- **The state database** (e.g. `state/search.db`), which the indexer creates and keeps up to date.
+  It holds every document. Keep it between runs, and don't publish it.
+- **The output directory** (e.g. `site/search/`), written by each `publish`. Serve it as static files;
+  its URL is what the client opens. Keep it between runs too, and don't put anything else in it:
+  publishing removes files it no longer needs.
+
+Each publish rewrites a few small files in place (`manifest.json`, `recent.json`, `fields/`), and
+sometimes adds and removes segment directories under `seg/`. To deploy, sync the whole directory,
+deletions included (e.g. commit with `git add -A` and push). If the upload isn't atomic, upload
+`manifest.json` last. Files under `seg/` never change, so they can be cached indefinitely.
+
 ### Building and updating an index
 
 ```ts
 import { Indexer } from 'static-search/build';
 
-// the build state, outside the published tree; the index's own output directory
+// the state database, and the output directory
 const indexer = new Indexer('state/search.db', 'site/search');
 try {
   indexer.upsert([
@@ -96,10 +77,6 @@ same key** is a no-op, and a publish that changes nothing rewrites nothing but t
 timestamp. A document without a key is always added as a new one, so a source that may replay
 documents (re-reading a day's log, say) needs stable keys, made up if need be (e.g. day and line
 number); the key is also what an edit or deletion refers to.
-
-Keep the state database and the output directory together, as described in "How it fits
-together" above. `publish` refuses to run if the output directory is missing segments the database
-records.
 
 Options (`new Indexer(state, out, { recentMaxDocs: 500 })`, see `IndexerOptions`) are checked when
 the indexer is opened and saved in the state database.
