@@ -286,7 +286,7 @@ results. Every query gives identical results on both rooms:
   edit's new word, against the replayed FTS5 database after the injection, after the flush and
   merge, every 20 updates, and at the end: all identical. The removed words find nothing, and the
   edited message is found by its new text.
-- The tokenizer is not FTS5's (letters and numbers, NFKD, diacritics stripped, lowercased); none of
+- The tokenizer is not FTS5's (letters and numbers, NFKD, accents stripped from Latin, Greek and Cyrillic, full case folding); none of
   these queries differ because of it.
 - `test/search.test.ts` checks every query of a set (words, phrases, prefixes, punctuation, facets,
   dates), both orders, every page, against brute force, through 25 rounds of additions, edits,

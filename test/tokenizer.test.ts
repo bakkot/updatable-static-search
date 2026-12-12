@@ -11,6 +11,16 @@ test('tokenize splits on punctuation and folds', () => {
   assert.deepEqual(tokenize('ΟΔΟΣ οδος'), ['οδοσ', 'οδοσ']);
   assert.deepEqual(tokenize('日本語 テキスト'), ['日本語', 'テキスト']);
   assert.deepEqual(tokenize('emoji 🎉 here'), ['emoji', 'here']);
+  // full case folding
+  assert.deepEqual(tokenize('Straße STRASSE straße ẞ'), ['strasse', 'strasse', 'strasse', 'ss']);
+  assert.deepEqual(tokenize('İstanbul ISTANBUL'), ['istanbul', 'istanbul']);
+  assert.deepEqual(tokenize('Ὀδυσσεύς ΟΔΥΣΣΕΥΣ'), ['οδυσσευσ', 'οδυσσευσ']);
+  assert.deepEqual(tokenize('Ёлка ёлка елка'), ['елка', 'елка', 'елка']);
+  // marks that aren't accents are kept
+  assert.deepEqual(tokenize('किताब कुत्ता'), ['किताब', 'कुत्ता']);
+  assert.notDeepEqual(tokenize('が'), tokenize('か'));
+  assert.deepEqual(tokenize('が'), tokenize('か\u3099'));
+  assert.deepEqual(tokenize('ガ'), tokenize('ｶﾞ'));
   assert.deepEqual(tokenize('  '), []);
 });
 
