@@ -1,15 +1,16 @@
 // Builds the FTS5 baseline and our index for a room from its extracted rows.
 //
-// Usage: node eval/build.ts tc39|whatwg [fts5] [ours] [--opt key=value ...]
+// Usage: node eval/build.ts tc39|whatwg [fts5] [ours] [--opt name=value ...]
 
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
-import { Indexer, type IndexerOptions } from '../src/build/indexer.ts';
+import { Indexer, parseOptionAssignments, type IndexerOptions } from '../src/build/indexer.ts';
 import { readRows, type Row } from './extract.ts';
 import { OUT, ROOMS, roomDir, toDoc } from './common.ts';
+import { cli } from './args.ts';
 
 // the baseline, exactly as matrix-archive-bot's render-sql.js builds it
 const SCHEMA = `
@@ -82,14 +83,17 @@ export function dirSize(dir: string): { bytes: number; files: number } {
 }
 
 if (import.meta.main) {
-  const [which, ...rest] = process.argv.slice(2);
+  const { values, positionals, fail } = cli('usage: node eval/build.ts tc39|whatwg [fts5] [ours] [--opt name=value ...]', {
+    opt: { type: 'string', multiple: true, default: [] },
+  }, { min: 2, max: 3 });
+  const [which, ...rest] = positionals;
+  for (const r of rest) if (r !== 'fts5' && r !== 'ours') fail(`unknown index kind ${r}`);
   const room = ROOMS[which] ?? which;
-  const opts: Record<string, number> = {};
-  for (let i = 0; i < rest.length; i++) {
-    if (rest[i] === '--opt') {
-      const [k, v] = rest[++i].split('=');
-      opts[k] = Number(v);
-    }
+  let opts: Partial<IndexerOptions> = {};
+  try {
+    opts = parseOptionAssignments(values.opt);
+  } catch (e) {
+    fail((e as Error).message);
   }
   const rows = readRows(room);
   if (rest.includes('fts5')) {

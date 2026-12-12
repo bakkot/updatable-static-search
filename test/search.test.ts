@@ -52,6 +52,7 @@ for (const commonWords of [0, 5, 1000]) test(`search matches brute force through
   let index: SearchIndex | null = null;
   // a client with a tiny cache, which keeps almost nothing between requests
   let small: SearchIndex | null = null;
+  let noSpeculation: SearchIndex | null = null;
   let sawFlush = false;
   let sawMerge = false;
   for (let round = 0; round < 25; round++) {
@@ -91,6 +92,8 @@ for (const commonWords of [0, 5, 1000]) test(`search matches brute force through
     await index.reload();
     if (small == null) small = await SearchIndex.open('mem:/', { fetch: fsFetch(out), cacheBytes: 500, logLimit: 3 });
     else await small.reload();
+    if (noSpeculation == null) noSpeculation = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+    else await noSpeculation.reload();
 
     const ids = new Map<string, number>();
     for (const row of indexer.db.prepare('select id, key from docs').iterate()) ids.set(String(row.key), Number(row.id));
@@ -116,6 +119,10 @@ for (const commonWords of [0, 5, 1000]) test(`search matches brute force through
         }
         assert.deepEqual(got, want, `round ${round}, query ${JSON.stringify(query)}, ${order}`);
         if (round % 5 === 0) {
+          // speculation only changes which chunks are fetched early
+          noSpeculation!.speculate = false;
+          const unspeculative: SearchPage = await noSpeculation!.search(query, { order, limit: 7, cursor: null });
+          assert.deepEqual(unspeculative.results.map(x => x.id), want.slice(0, 7), `no speculation: round ${round}, query ${JSON.stringify(query)}, ${order}`);
           const first: SearchPage = await small.search(query, { order, limit: 7 });
           assert.deepEqual(first.results.map(x => x.id), want.slice(0, 7), `small cache: round ${round}, query ${JSON.stringify(query)}, ${order}`);
           assert.ok(small.requestLog().length <= 3);
@@ -326,28 +333,6 @@ test('the client cache stays within its budget and forgets segments which are go
   assert.ok(before.every(p => cache.get(`${p}/t0.bin`) == null));
   assert.equal((await index.search('seven', { limit: 100 })).results.length, 28);
 
-  // an aborted search stops: one aborted before it starts, even if it would need no requests...
-  const ac = new AbortController();
-  ac.abort(new Error('superseded'));
-  await assert.rejects(index.search('common', { signal: ac.signal }), /superseded/);
-  await assert.rejects(index.search('nonexistentword', { signal: ac.signal }), /superseded/);
-  // ... and one aborted while waiting for the network, at every stage
-  let aborted = 0;
-  for (const q of ['w5', 'common', 'common seven', 'seven after:1970-01-01', 'zzzz']) {
-    for (let delay = 0; delay < 8; delay++) {
-      const fresh = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
-      const late = new AbortController();
-      let settled = false;
-      const search = fresh.search(q, { signal: late.signal, limit: 5 });
-      search.then(() => (settled = true), () => (settled = true));
-      for (let t = 0; t < delay; t++) await new Promise(res => setImmediate(res));
-      if (settled) continue;
-      aborted++;
-      late.abort(new Error('late'));
-      await assert.rejects(search, /late/, `${q} ${delay}`);
-    }
-  }
-  assert.ok(aborted > 20, `${aborted}`);
   indexer.close();
 });
 

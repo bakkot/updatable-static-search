@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { cli } from './args.ts';
 
 const BOT = path.join(import.meta.dirname, '..', 'matrix-archive-bot');
 const require = createRequire(path.join(BOT, 'x.js'));
@@ -77,7 +78,8 @@ export function loadRoom(room: string) {
 
 if (import.meta.main) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  for (const room of process.argv.slice(2)) {
+  const { positionals } = cli('usage: node eval/extract.ts <room name> ...', {}, { min: 1, max: Infinity });
+  for (const room of positionals) {
     const ctx = loadRoom(room);
     const days: string[] = ctx.structure.days.map((d: { day: string }) => d.day);
     const out = fs.openSync(dataFile(sanitizeRoomName(room)), 'w');

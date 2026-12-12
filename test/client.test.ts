@@ -1,0 +1,116 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { Indexer, type InputDoc } from '../src/build/indexer.ts';
+import { SearchIndex } from '../src/client/search.ts';
+import type { FetchFn } from '../src/client/fetcher.ts';
+import { fsFetch, tmpDir } from './helpers.ts';
+
+// An index with every kind of file: segments with posting packs (nothing inline), a recent segment,
+// a field, and timestamp indexes.
+function buildIndex(): string {
+  const dir = tmpDir('client');
+  const out = path.join(dir, 'out');
+  const indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 100, inlineBytes: 0, bucketBits: 2 });
+  const docs: InputDoc[] = [];
+  for (let i = 0; i < 150; i++) docs.push({ key: String(i), ts: i * 86400_000, text: `common word${i % 10}`, fields: { author: `a${i % 3}` } });
+  indexer.upsert(docs.slice(0, 100));
+  indexer.publish();
+  indexer.upsert(docs.slice(100));
+  indexer.publish();
+  indexer.close();
+  return out;
+}
+
+// A fetch which holds requests matching `gate` until released.
+function gatedFetch(out: string, gate: RegExp) {
+  const inner = fsFetch(out);
+  let release!: () => void;
+  const released = new Promise<void>(res => (release = res));
+  let onStart!: () => void;
+  const started = new Promise<void>(res => (onStart = res));
+  const urls: string[] = [];
+  const fetch: FetchFn = async (url, init) => {
+    urls.push(url);
+    if (gate.test(url)) {
+      onStart();
+      await released;
+    }
+    return inner(url, init);
+  };
+  return { fetch, started, release, urls };
+}
+
+test('a search aborted while waiting for any kind of file rejects with the reason', async () => {
+  const out = buildIndex();
+  const cases: [string, RegExp][] = [
+    ['common', /\/t\d+\.bin$/], // dictionary
+    ['common word3', /\/p\d+\.bin$/], // postings
+    ['word3', /\/d[0-9a-z]+\.bin$/], // documents
+    ['word3', /recent\.json/], // recent segment
+    ['common after:1970-02-01', /\/ts\.bin$/], // timestamp index
+    ['author:a1', /fields\/author\.json/], // field values
+  ];
+  for (const [query, gate] of cases) {
+    const g = gatedFetch(out, gate);
+    // (open doesn't wait for the recent segment, so this works for it too)
+    const index = await SearchIndex.open('mem:/', { fetch: g.fetch });
+    const ac = new AbortController();
+    const search = index.search(query, { signal: ac.signal });
+    await g.started;
+    // let the stage's other requests start, then abort
+    await new Promise(res => setTimeout(res, 5));
+    ac.abort(new Error(`aborted at ${gate}`));
+    const requested = g.urls.length;
+    g.release();
+    await assert.rejects(search, (e: Error) => e.message === `aborted at ${gate}`, `${query} ${gate}`);
+    // nothing after the stage was requested
+    assert.equal(g.urls.length, requested, `${query} ${gate}: ${g.urls.slice(requested)}`);
+    // and the same search, not aborted, works
+    assert.ok((await index.search(query)).results.length > 0, `${query} ${gate}`);
+  }
+});
+
+test('a search aborted before it starts rejects, even if it would need no requests', async () => {
+  const out = buildIndex();
+  const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+  await index.search('common');
+  const ac = new AbortController();
+  ac.abort(new Error('superseded'));
+  await assert.rejects(index.search('common', { signal: ac.signal }), /superseded/);
+  await assert.rejects(index.search('nonexistentword', { signal: ac.signal }), /superseded/);
+});
+
+test('invalid client options are rejected', async () => {
+  const out = buildIndex();
+  await assert.rejects(SearchIndex.open('mem:/', { fetch: fsFetch(out), maxConcurrent: 0 }), RangeError);
+  await assert.rejects(SearchIndex.open('mem:/', { fetch: fsFetch(out), maxConcurrent: 1.5 }), RangeError);
+  await assert.rejects(SearchIndex.open('mem:/', { fetch: fsFetch(out), cacheBytes: -1 }), RangeError);
+  const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out), maxConcurrent: 1, cacheBytes: 0, logLimit: Infinity });
+  await assert.rejects(index.search('common', { limit: 0 }), RangeError);
+  await assert.rejects(index.search('common', { limit: NaN }), RangeError);
+  await assert.rejects(index.search('common', { cursor: 1.5 }), RangeError);
+  await assert.rejects(index.search('common', { order: 'sideways' as 'newest' }), RangeError);
+  // with one request at a time and no cache, everything still works
+  assert.equal((await index.search('common', { limit: 200 })).results.length, 150);
+});
+
+test('a client refuses an index in another format, before reading anything else', async () => {
+  const out = buildIndex();
+  const manifest = JSON.parse(fs.readFileSync(path.join(out, 'manifest.json'), 'utf8'));
+  const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+  fs.writeFileSync(path.join(out, 'manifest.json'), JSON.stringify({ ...manifest, format: 99 }));
+  const requested: string[] = [];
+  const inner = fsFetch(out);
+  await assert.rejects(
+    SearchIndex.open('mem:/', { fetch: (url, init) => (requested.push(url), inner(url, init)) }),
+    /format 99, but this client reads format 1/,
+  );
+  assert.deepEqual(requested, ['mem:/manifest.json']);
+  // a client already open keeps working with what it has
+  await assert.rejects(index.reload(), /format 99/);
+  assert.equal(index.manifest.format, 1);
+  assert.equal((await index.search('word3')).results.length, 15);
+});

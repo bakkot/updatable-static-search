@@ -7,7 +7,7 @@
 // Setup: days before the replayed one are indexed in bulk, except for the last `seed` days, which are
 // published one day at a time, so the recent segment and small segments are in a realistic state.
 //
-// Usage: node eval/replay.ts [day] [seed days]
+// Usage: node eval/replay.ts [--day YYYY-MM-DD] [--seed days]
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,6 +24,7 @@ import { OUT, toDoc } from './common.ts';
 import { splitDb } from './build.ts';
 import { compareAll, openBaseline } from './compare.ts';
 import { QUERIES } from './queries.ts';
+import { cli, num } from './args.ts';
 
 const require = createRequire(path.join(import.meta.dirname, '..', 'matrix-archive-bot', 'x.js'));
 const { loadDays } = require('./model.js');
@@ -31,8 +32,13 @@ const { applyModifications, root } = require('./utils.js');
 
 const ROOM = 'TC39 Delegates';
 const SANITIZED = 'TC39_Delegates';
-const DAY = process.argv[2] ?? '2025-11-19';
-const SEED = Number(process.argv[3] ?? 210);
+const { values, fail } = cli('usage: node eval/replay.ts [--day YYYY-MM-DD (default 2025-11-19)] [--seed days published daily before it (default 210)]', {
+  day: { type: 'string', default: '2025-11-19' },
+  seed: { type: 'string', default: '210' },
+}, { max: 0 });
+if (!/^\d{4}-\d\d-\d\d$/.test(values.day)) fail(`bad --day ${values.day}`);
+const DAY = values.day;
+const SEED = num(values.seed, '--seed', fail)!;
 const DIR = path.join(OUT, 'replay');
 const BATCH_MS = 5 * 60 * 1000;
 

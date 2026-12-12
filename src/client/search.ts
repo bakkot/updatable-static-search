@@ -4,10 +4,10 @@
 // 1. Look up every query term in every segment's dictionary (one block per term per segment, all in
 //    parallel, along with the recent segment and anything else that doesn't depend on them). Rare
 //    terms' postings are stored inline, so their lookup is complete.
-// 2. Walk the id space in windows, in result order. Each window is bounded by chunks of the "lead"
-//    clause (the one with fewest remaining postings): its candidates are exactly known. Chunks of the
-//    other clauses are fetched only if they can contain a candidate; those that will very likely be
-//    needed are fetched speculatively alongside the lead's chunks, saving a round trip.
+// 2. Walk the id space in windows, in result order (plan.ts). Each window is bounded by chunks of the
+//    "lead" clause (the one with fewest remaining postings): its candidates are exactly known. Chunks
+//    of the other clauses are fetched only if they can contain a candidate; those that will very
+//    likely be needed are fetched speculatively alongside the lead's chunks, saving a round trip.
 //    Phrases add a clause per adjacent pair of words: bigrams of common words are indexed, so a rare
 //    phrase of common words ("spec the") doesn't mean checking every document with both words.
 // 3. Check surviving candidates against the document store, in order, until the page is full. The
@@ -15,33 +15,47 @@
 //    the query are checked. Stale postings of edited or deleted documents are dropped earlier, by the
 //    segments' dead lists.
 //
-// Results are ordered by id (which is timestamp order). Directions are handled uniformly with
-// "keys": key = id when newest first, -id when oldest first, and windows walk keys downwards.
+// Pages are selected in id order: a page holds the first `limit` matches after the cursor in id
+// order (ids follow arrival, which is nearly timestamp order), and its cursor is the last of them
+// in id order. Within a page, results are then sorted by timestamp.
 
 import { ByteReader, decoder } from '../bytes.ts';
 import {
-  bigramTerm, bucketName, decodeDictBlock, decodePostings, decodeTsIndex, fieldTerm,
-  type ChunkRef, type DictEntry, type DocTuple, type FieldValues, type Manifest, type RecentSegment, type SegmentInfo,
+  bigramTerm, bucketName, decodeDictBlock, decodePostings, decodeTsIndex, fieldTerm, FORMAT,
+  type DictEntry, type DocTuple, type FieldValues, type Manifest, type RecentSegment,
 } from '../format.ts';
 import { matches, parseQuery, resolveFieldValue, QueryError, type FieldFilter, type ParsedQuery } from '../query.ts';
 import { tokenize } from '../tokenizer.ts';
 import { ByteLru } from './lru.ts';
 import { Fetcher, NotFoundError, type FetchFn, type FetchLogEntry } from './fetcher.ts';
+import {
+  chunksWithCandidates, intersect, leadCandidates, mergeRecent, nextWindow, speculativeChunks,
+  type Candidate, type Chunk, type ClauseLists, type List, type Seg,
+} from './plan.ts';
 
 export { QueryError, NotFoundError };
 
 export interface SearchOptions {
+  /** `'newest'` (the default) or `'oldest'` first. */
   order?: 'newest' | 'oldest';
+  /** Results per page, from 1; default 25. */
   limit?: number;
-  // the id of the last result of the previous page
+  /**
+   * For the next page: the previous page's `cursor`, unchanged, with the same query and order. (Not
+   * the id of its last displayed result, which may differ: see `SearchPage.cursor`.)
+   */
   cursor?: number | null;
-  // stops the search (with the signal's reason) when aborted, e.g. when the user has typed more;
-  // requests other searches share are not cancelled
+  /**
+   * Stops the search when aborted (e.g. because the user has typed more): the search rejects with
+   * the signal's reason, at whatever stage it was. Requests shared with other searches go on.
+   */
   signal?: AbortSignal;
 }
 
 export interface Result {
+  /** The document's id in the index (assigned by the indexer in arrival order). */
   id: number;
+  /** Milliseconds since the epoch. */
   ts: number;
   text: string;
   fields: Record<string, string[]>;
@@ -49,75 +63,68 @@ export interface Result {
 }
 
 export interface SearchStats {
+  /** Requests made, and bytes received, for this search. */
   requests: number;
   bytes: number;
   ms: number;
+  /** Documents checked against the query, and how many of them didn't match. */
   candidatesChecked: number;
   candidatesRejected: number;
+  /** How many times the index was found republished, and the manifest reloaded, during the search. */
   manifestReloads: number;
 }
 
 export interface SearchPage {
+  /** Sorted by timestamp (ties by id), in the requested order. */
   results: Result[];
-  // pass as `cursor` to get the next page; null if there are no more results. (A full page always has
-  // a cursor, so the next page may be empty.) It's the id of the page's last result in id order, which
-  // is not necessarily its last result: results are sorted by timestamp within a page.
+  /**
+   * Pass as `cursor`, with the same query and order, for the next page; null if there are no more
+   * results. A full page always has a cursor, so the next page may be empty. Pages are chosen in id
+   * order and then sorted by timestamp, so this is the id of the page's last result in id order,
+   * which is usually but not always its last result.
+   */
   cursor: number | null;
   stats: SearchStats;
 }
 
 export interface OpenOptions {
+  /** The fetch function to use (default: the global `fetch`). */
   fetch?: FetchFn;
+  /** The most requests to have in flight at once, from 1; default 32. */
   maxConcurrent?: number;
-  // roughly how much memory to use for cached index files (default 64 MB)
+  /** Roughly how much memory to use for cached index files, in bytes; default 64 MB. */
   cacheBytes?: number;
-  // how many entries of the request log to keep (default 1000)
+  /** How many entries of the request log (`requestLog()`) to keep; default 1000. */
   logLimit?: number;
 }
 
 // parsed dictionary blocks and documents take a few times the memory of their bytes
 const PARSED_SIZE_FACTOR = 3;
 
-interface Seg {
-  info: SegmentInfo;
-  dead: Set<number>;
-}
-
-interface Chunk {
-  seg: Seg;
-  hiKey: number;
-  loKey: number;
-  count: number;
-  ref: ChunkRef | null;
-  // descending, dead ids removed; null until loaded
-  keys: number[] | null;
-}
-
-interface List {
-  seg: Seg;
-  chunks: Chunk[];
-}
-
-interface ClauseLists {
-  lists: List[];
-}
+const MAX_WINDOW_CHUNKS = 16;
 
 interface RecentDoc {
   tuple: DocTuple;
   tokens: string[];
 }
 
-interface Candidate {
-  key: number;
-  seg: Seg | null; // null: from the recent segment, already checked
-  doc: DocTuple | null;
+type RecentCandidate = Extract<Candidate, { seg: null }>;
+
+function check(name: string, v: number | undefined, min: number, integer: boolean, allowInfinity = false): void {
+  if (v === undefined) return;
+  const ok = typeof v === 'number' && v >= min && ((allowInfinity && v === Infinity) || (Number.isFinite(v) && (!integer || Number.isInteger(v))));
+  if (!ok) throw new RangeError(`${name} must be ${integer ? 'an integer' : 'a number'} of at least ${min}, not ${String(v)}`);
 }
 
-const MAX_WINDOW_CHUNKS = 16;
-
+/** A published index, opened from its base URL. */
 export class SearchIndex {
   readonly fetcher: Fetcher;
   manifest!: Manifest;
+  /**
+   * Whether to fetch posting chunks which will probably be needed before it's known that they are,
+   * to save round trips. Only affects cost, never results; for tuning and testing.
+   */
+  speculate = true;
   private segs: Seg[] = [];
   private recent: Promise<RecentDoc[]> = Promise.resolve([]);
   private segByPath = new Map<string, Seg>();
@@ -129,20 +136,31 @@ export class SearchIndex {
     this.cache = new ByteLru(cacheBytes);
   }
 
+  /** Opens the index at `baseUrl` (the directory holding manifest.json), fetching its manifest. */
   static async open(baseUrl: string, opts: OpenOptions = {}): Promise<SearchIndex> {
+    check('maxConcurrent', opts.maxConcurrent, 1, true);
+    check('cacheBytes', opts.cacheBytes, 0, false, true);
+    check('logLimit', opts.logLimit, 0, true, true);
     const idx = new SearchIndex(new Fetcher(baseUrl, opts.fetch, opts.maxConcurrent, opts.logLimit), opts.cacheBytes ?? 64 * 1024 * 1024);
     await idx.reload();
     return idx;
   }
 
-  // Fetches the current manifest. Called automatically (with `bust`) when a file of the old one has gone.
+  /**
+   * Fetches the current manifest. Called automatically (with `bust`, which also bypasses caches in
+   * between) when a file of the old one has gone. Throws if the index is in a format this client
+   * doesn't read, keeping the previous state.
+   */
   async reload(bust = false): Promise<void> {
     const m = await this.fetcher.fresh<Manifest>('manifest.json', bust);
+    if (m == null || typeof m !== 'object' || m.format !== FORMAT) {
+      throw new Error(`the index is in format ${JSON.stringify((m as Manifest | null)?.format)}, but this client reads format ${FORMAT}; update the client`);
+    }
     this.manifest = m;
     const segByPath = new Map<string, Seg>();
     this.segs = m.segments.map(info => {
       const old = this.segByPath.get(info.path);
-      // segments are immutable, so cached blocks stay valid; only the dead list changes
+      // segments are immutable, so cached blocks stay valid; only the dead list grows
       const seg: Seg = old != null && old.info.dead.length === info.dead.length ? old : { info, dead: new Set(info.dead) };
       segByPath.set(info.path, seg);
       return seg;
@@ -158,21 +176,32 @@ export class SearchIndex {
     this.recent.catch(() => {});
   }
 
+  /** The index's filterable fields (e.g. `author`). */
   get fieldNames(): string[] {
     return Object.keys(this.manifest.fields);
   }
 
+  /** A field's values, with their aliases. */
   async fieldValues(field: string): Promise<[string, string[]][]> {
     const f = this.manifest.fields[field];
     if (f == null) return [];
     return (await this.fetcher.versioned<FieldValues>(f.path, f.version)).values;
   }
 
+  /** Parses a query, throwing a QueryError if it's invalid. */
   parse(query: string): ParsedQuery {
     return parseQuery(query, this.fieldNames);
   }
 
+  /**
+   * Finds a page of documents matching `query`. Rejects with a QueryError for an invalid query, a
+   * RangeError for invalid options, or the signal's reason if aborted. If the index is republished
+   * during the search and a file it needs has gone, reloads the manifest and resumes.
+   */
   async search(query: string, opts: SearchOptions = {}): Promise<SearchPage> {
+    if (opts.order != null && opts.order !== 'newest' && opts.order !== 'oldest') throw new RangeError(`order must be 'newest' or 'oldest', not ${String(opts.order)}`);
+    check('limit', opts.limit, 1, true);
+    if (opts.cursor != null && !Number.isSafeInteger(opts.cursor)) throw new RangeError(`cursor must be an integer or null, not ${String(opts.cursor)}`);
     const q = this.parse(query);
     const startRequests = this.fetcher.requests;
     const startBytes = this.fetcher.bytes;
@@ -202,11 +231,12 @@ export class SearchIndex {
     }
   }
 
+  /** The most recent requests (up to `logLimit`), for measuring. */
   requestLog(): FetchLogEntry[] {
     return this.fetcher.log;
   }
 
-  // ---- dictionary ----
+  // ---- files ----
 
   // a file, through the cache: `parse` makes what's cached from its bytes, and `factor` estimates its size
   private file<T>(path: string, factor: number, parse: (buf: Uint8Array) => T): Promise<T> {
@@ -224,13 +254,16 @@ export class SearchIndex {
     return p;
   }
 
+  // ---- dictionary ----
+
   private dictBlock(seg: Seg, i: number): Promise<Map<string, DictEntry>> {
     return this.file(`${seg.info.path}/t${i}.bin`, PARSED_SIZE_FACTOR, buf => new Map(decodeDictBlock(buf).map(e => [e.term, e])));
   }
 
   private async lookup(seg: Seg, term: string, prefix: boolean): Promise<DictEntry[]> {
     const dict = seg.info.dict;
-    // last block whose first term is <= term
+    // the last block whose separator is <= term (separators are no greater than their block's first
+    // term, and greater than every term in earlier blocks)
     let lo = 0;
     let hi = dict.length;
     while (hi - lo > 1) {
@@ -243,7 +276,7 @@ export class SearchIndex {
       return e == null ? [] : [e];
     }
     // every term with this prefix is less than term + U+FFFF (which no token contains)
-    const end = term + '\uffff';
+    const end = term + '￿';
     const blocks = [lo];
     for (let i = lo + 1; i < dict.length && dict[i] < end; i++) blocks.push(i);
     const maps = await Promise.all(blocks.map(i => this.dictBlock(seg, i)));
@@ -258,12 +291,12 @@ export class SearchIndex {
 
   private makeList(seg: Seg, e: DictEntry, keyOf: (id: number) => number, newest: boolean): List {
     let chunks: Chunk[];
-    if (e.ids != null) {
+    if (e.chunks == null) {
       const ids = e.ids.filter(id => !seg.dead.has(id));
       const keys = newest ? ids : ids.map(keyOf).reverse();
       chunks = keys.length === 0 ? [] : [{ seg, hiKey: keys[0], loKey: keys[keys.length - 1], count: keys.length, ref: null, keys }];
     } else {
-      chunks = e.chunks!.map(c => ({
+      chunks = e.chunks.map(c => ({
         seg,
         hiKey: newest ? c.maxId : -c.minId,
         loKey: newest ? c.minId : -c.maxId,
@@ -277,8 +310,8 @@ export class SearchIndex {
   }
 
   private async loadChunk(c: Chunk, newest: boolean): Promise<void> {
-    if (c.keys != null) return;
-    const ref = c.ref!;
+    const ref = c.ref;
+    if (c.keys != null || ref == null) return;
     const pack = await this.file(`${c.seg.info.path}/p${ref.pack}.bin`, 1, buf => buf);
     const ids = decodePostings(new ByteReader(pack, ref.offset, ref.offset + ref.length), ref.count).filter(id => !c.seg.dead.has(id));
     c.keys = newest ? ids : ids.map(id => -id).reverse();
@@ -296,21 +329,13 @@ export class SearchIndex {
 
   // ---- evaluation ----
 
-  private async evaluate(q: ParsedQuery, opts: SearchOptions): Promise<SearchPage> {
-    const newest = (opts.order ?? 'newest') === 'newest';
-    const limit = opts.limit ?? 25;
-    const keyOf = (id: number) => (newest ? id : -id);
+  // Each clause's posting lists, in every segment: a word, a prefix, a field filter (once its values
+  // are resolved), or an adjacent pair of words in a phrase.
+  private clauseLists(
+    q: ParsedQuery, keyOf: (id: number) => number, newest: boolean,
+    fieldValues: Map<FieldFilter, Set<string>>, resolving: Promise<unknown>, signal: AbortSignal | undefined,
+  ): Promise<ClauseLists>[] {
     const segs = this.segs;
-    const stats: SearchStats = { requests: 0, bytes: 0, ms: 0, candidatesChecked: 0, candidatesRejected: 0, manifestReloads: 0 };
-
-    // field filters resolve to sets of values
-    const fieldValues = new Map<FieldFilter, Set<string>>();
-    const resolving = Promise.all(q.fields.map(async f => {
-      const values = await this.fieldValues(f.field);
-      fieldValues.set(f, new Set(resolveFieldValue(values, f.value)));
-    }));
-
-    // each clause is a union of posting lists, across segments and (for prefixes and fields) terms
     const listsFor = async (terms: string[], prefix: boolean): Promise<ClauseLists> => {
       const lists: List[] = [];
       await Promise.all(segs.map(async seg => {
@@ -320,10 +345,11 @@ export class SearchIndex {
       }));
       return { lists };
     };
-    const clausePromises: Promise<ClauseLists>[] = [
+    const out: Promise<ClauseLists>[] = [
       ...q.clauses.map(c => listsFor([c.token], c.prefix)),
       ...q.fields.map(async f => {
         await resolving;
+        signal?.throwIfAborted();
         return listsFor([...fieldValues.get(f)!].map(v => fieldTerm(f.field, v)), false);
       }),
     ];
@@ -338,7 +364,7 @@ export class SearchIndex {
     }
     for (const pair of pairs) {
       const [a, b] = JSON.parse(pair) as [string, string];
-      clausePromises.push((async () => {
+      out.push((async () => {
         const lists: List[] = [];
         await Promise.all(segs.map(async seg => {
           const [ea, eb, ebi] = await Promise.all([this.lookup(seg, a, false), this.lookup(seg, b, false), this.lookup(seg, bigramTerm(a, b), false)]);
@@ -352,14 +378,19 @@ export class SearchIndex {
         return { lists };
       })());
     }
+    return out;
+  }
 
-    // date filters bound the ids in each segment, via its timestamp index
-    const segBounds = new Map<Seg, [number, number] | null>();
-    const bounding = q.after == null && q.before == null ? [] : segs.map(async seg => {
+  // The range of ids each segment may have within the date filters, from its timestamp index (null
+  // for a segment with none); null if the query has no date filter.
+  private async dateBounds(q: ParsedQuery): Promise<Map<Seg, [number, number] | null> | null> {
+    if (q.after == null && q.before == null) return null;
+    const after = q.after ?? -Infinity;
+    const before = q.before ?? Infinity;
+    const bits = this.manifest.tsGroupBits;
+    const bounds = new Map<Seg, [number, number] | null>();
+    await Promise.all(this.segs.map(async seg => {
       const index = await this.file(`${seg.info.path}/ts.bin`, PARSED_SIZE_FACTOR, decodeTsIndex);
-      const after = q.after ?? -Infinity;
-      const before = q.before ?? Infinity;
-      const bits = this.manifest.tsGroupBits;
       let min = Infinity;
       let max = -Infinity;
       for (const [b, minTs, maxTs] of index) {
@@ -368,13 +399,76 @@ export class SearchIndex {
           max = Math.max(max, (b + 1) * 2 ** bits - 1);
         }
       }
-      segBounds.set(seg, min <= max ? [min, max] : null);
-    });
+      bounds.set(seg, min <= max ? [min, max] : null);
+    }));
+    return bounds;
+  }
 
-    const [clauses, recentDocs] = await Promise.all([Promise.all(clausePromises), this.recent, ...bounding, resolving]);
-    opts.signal?.throwIfAborted();
+  // Checks candidates, in order, against the document store, appending matches to `results` until
+  // it has `limit`. Fetches documents a batch at a time, the batch sized by the acceptance rate so
+  // far; returns the new acceptance rate.
+  private async verify(
+    q: ParsedQuery, fieldValues: Map<FieldFilter, Set<string>>, candidates: Candidate[], keyOf: (key: number) => number,
+    results: Result[], limit: number, acceptRate: number, stats: SearchStats, signal: AbortSignal | undefined,
+  ): Promise<number> {
+    let pos = 0;
+    while (pos < candidates.length && results.length < limit) {
+      const want = Math.min(500, Math.ceil((limit - results.length) / Math.max(acceptRate, 0.02)));
+      // The batch's buckets are held here rather than looked up in the cache later, so that they
+      // stay available however the cache evicts.
+      const batch = new Map<string, Promise<Map<number, DocTuple>>>();
+      for (let j = pos; j < candidates.length && j < pos + want; j++) {
+        const c = candidates[j];
+        if (c.seg == null) continue;
+        const p = this.bucketPath(c.seg, keyOf(c.key));
+        if (!batch.has(p)) batch.set(p, this.bucket(c.seg, keyOf(c.key)));
+      }
+      await Promise.all(batch.values());
+      signal?.throwIfAborted();
+      let checked = 0;
+      let accepted = 0;
+      for (; pos < candidates.length && results.length < limit; pos++) {
+        const c = candidates[pos];
+        let doc: DocTuple | null;
+        if (c.seg == null) {
+          doc = c.doc;
+        } else {
+          const p = batch.get(this.bucketPath(c.seg, keyOf(c.key)));
+          if (p == null) break; // not in this batch
+          doc = (await p).get(keyOf(c.key)) ?? null;
+          checked++;
+          stats.candidatesChecked++;
+          if (doc == null || !matches(q, { ts: doc[1], tokens: tokenize(doc[2]), fields: doc[3] }, fieldValues)) {
+            stats.candidatesRejected++;
+            continue;
+          }
+          accepted++;
+        }
+        results.push({ id: doc[0], ts: doc[1], text: doc[2], fields: doc[3], payload: doc[4] });
+      }
+      if (checked > 0) acceptRate = Math.max(0.02, accepted / checked);
+    }
+    return acceptRate;
+  }
 
-    const recentMatches: Candidate[] = [];
+  private async evaluate(q: ParsedQuery, opts: SearchOptions): Promise<SearchPage> {
+    const newest = (opts.order ?? 'newest') === 'newest';
+    const limit = opts.limit ?? 25;
+    const signal = opts.signal;
+    const keyOf = (id: number) => (newest ? id : -id);
+    const stats: SearchStats = { requests: 0, bytes: 0, ms: 0, candidatesChecked: 0, candidatesRejected: 0, manifestReloads: 0 };
+
+    // everything which doesn't depend on postings, in parallel
+    const fieldValues = new Map<FieldFilter, Set<string>>();
+    const resolving = Promise.all(q.fields.map(async f => {
+      fieldValues.set(f, new Set(resolveFieldValue(await this.fieldValues(f.field), f.value)));
+    }));
+    const [clauses, recentDocs, segBounds] = await Promise.all([
+      Promise.all(this.clauseLists(q, keyOf, newest, fieldValues, resolving, signal)), this.recent, this.dateBounds(q), resolving,
+    ]);
+    signal?.throwIfAborted();
+
+    const recentMatches: RecentCandidate[] = [];
     for (const d of recentDocs) {
       if (matches(q, { ts: d.tuple[1], tokens: d.tokens, fields: d.tuple[3] }, fieldValues)) {
         recentMatches.push({ key: keyOf(d.tuple[0]), seg: null, doc: d.tuple });
@@ -382,10 +476,10 @@ export class SearchIndex {
     }
     recentMatches.sort((a, b) => b.key - a.key);
 
-    // key range allowed by the date filters
+    // the key range allowed by the date filters
     let loBound = -Infinity;
     let hiBound = Infinity;
-    if (bounding.length > 0) {
+    if (segBounds != null) {
       let min = Infinity;
       let max = -Infinity;
       for (const b of segBounds.values()) {
@@ -395,21 +489,21 @@ export class SearchIndex {
         }
       }
       for (const c of recentMatches) {
-        min = Math.min(min, c.doc![0]);
-        max = Math.max(max, c.doc![0]);
+        min = Math.min(min, c.doc[0]);
+        max = Math.max(max, c.doc[0]);
       }
       if (min > max) return { results: [], cursor: null, stats };
       [loBound, hiBound] = newest ? [min, max] : [-max, -min];
     }
     const inSegBounds = (seg: Seg, key: number) => {
-      if (bounding.length === 0) return true;
+      if (segBounds == null) return true;
       const b = segBounds.get(seg);
       const id = keyOf(key);
       return b != null && id >= b[0] && id <= b[1];
     };
 
-    const startKey = opts.cursor == null ? Infinity : keyOf(opts.cursor);
-    let hi = Math.min(startKey, hiBound + 1);
+    // walk windows [lo, hi) downwards from the cursor
+    let hi = Math.min(opts.cursor == null ? Infinity : keyOf(opts.cursor), hiBound + 1);
     const results: Result[] = [];
     let recentPos = 0;
     while (recentPos < recentMatches.length && recentMatches[recentPos].key >= hi) recentPos++;
@@ -419,153 +513,26 @@ export class SearchIndex {
     let acceptRate = 1;
 
     while (results.length < limit && hi > loBound) {
-      let lo = -Infinity;
+      // no window: no indexed document matches below hi, so only the recent segment is left
+      const w = segPossible ? nextWindow(clauses, hi, loBound, windowChunks) : null;
+      const lo = w?.lo ?? -Infinity;
       let candidates: Candidate[] = [];
-
-      if (segPossible) {
-        const remaining = (c: ClauseLists) => {
-          let n = 0;
-          for (const l of c.lists) for (const ch of l.chunks) if (ch.loKey < hi) n += ch.count;
-          return n;
-        };
-        const order = clauses.map(c => ({ c, n: remaining(c) })).sort((a, b) => a.n - b.n);
-        const lead = order[0].c;
-        if (order[0].n > 0) {
-          // take the next few chunks of each of the lead's lists; the window is where they're all complete
-          const selected: Chunk[] = [];
-          for (const list of lead.lists) {
-            let i = 0;
-            while (i < list.chunks.length && list.chunks[i].loKey >= hi) i++;
-            const j = Math.min(i + windowChunks, list.chunks.length);
-            for (let k = i; k < j; k++) selected.push(list.chunks[k]);
-            if (j > i && j < list.chunks.length) lo = Math.max(lo, list.chunks[j - 1].loKey);
-          }
-          lo = Math.max(lo, loBound);
-          const others = order.slice(1).map(o => o.c);
-
-          // speculatively fetch other clauses' chunks which will probably contain candidates
-          let spanHi = -Infinity;
-          let spanLo = Infinity;
-          let expected = 0;
-          for (const c of selected) {
-            spanHi = Math.max(spanHi, Math.min(c.hiKey, hi - 1));
-            spanLo = Math.min(spanLo, Math.max(c.loKey, lo));
-            const width = c.hiKey - c.loKey + 1;
-            const overlap = Math.max(0, Math.min(c.hiKey, hi - 1) - Math.max(c.loKey, lo) + 1);
-            expected += c.count * (overlap / width);
-          }
-          const spanWidth = Math.max(1, spanHi - spanLo + 1);
-          const speculative: Chunk[] = [];
-          for (const c of others) {
-            for (const l of c.lists) {
-              for (const ch of l.chunks) {
-                if (ch.keys != null || ch.hiKey < spanLo || ch.loKey > spanHi) continue;
-                const overlap = Math.min(ch.hiKey, spanHi) - Math.max(ch.loKey, spanLo) + 1;
-                if (expected * (overlap / spanWidth) >= 2) speculative.push(ch);
-              }
-            }
-          }
-          await Promise.all([...selected, ...speculative].map(c => this.loadChunk(c, newest)));
-          opts.signal?.throwIfAborted();
-
-          // the lead's candidates in the window
-          const seen = new Map<number, Seg>();
-          for (const c of selected) {
-            for (const k of c.keys!) {
-              if (k < hi && k >= lo && inSegBounds(c.seg, k)) seen.set(k, c.seg);
-            }
-          }
-          candidates = [...seen].map(([key, seg]) => ({ key, seg, doc: null }));
-          candidates.sort((a, b) => b.key - a.key);
-
-          // fetch the other clauses' chunks which could contain a candidate
-          const hasCandidateIn = (c: Chunk) => {
-            // candidates are descending: find the first with key <= c.hiKey
-            let a = 0;
-            let b = candidates.length;
-            while (a < b) {
-              const m = (a + b) >> 1;
-              if (candidates[m].key > c.hiKey) a = m + 1;
-              else b = m;
-            }
-            return a < candidates.length && candidates[a].key >= c.loKey;
-          };
-          const needed: Chunk[] = [];
-          for (const c of others) {
-            for (const l of c.lists) for (const ch of l.chunks) if (ch.keys == null && hasCandidateIn(ch)) needed.push(ch);
-          }
-          await Promise.all(needed.map(c => this.loadChunk(c, newest)));
-          opts.signal?.throwIfAborted();
-
-          // intersect
-          for (const c of others) {
-            if (candidates.length === 0) break;
-            const present = new Set<number>();
-            for (const l of c.lists) {
-              for (const ch of l.chunks) {
-                if (ch.keys == null || ch.hiKey < lo || ch.loKey >= hi) continue;
-                for (const k of ch.keys) present.add(k);
-              }
-            }
-            candidates = candidates.filter(x => present.has(x.key));
-          }
-        }
+      if (w != null) {
+        await Promise.all([...w.selected, ...(this.speculate ? speculativeChunks(w, hi) : [])].map(c => this.loadChunk(c, newest)));
+        signal?.throwIfAborted();
+        candidates = leadCandidates(w, hi, inSegBounds);
+        await Promise.all(chunksWithCandidates(w.others, candidates).map(c => this.loadChunk(c, newest)));
+        signal?.throwIfAborted();
+        candidates = intersect(candidates, w.others, lo, hi);
       }
-
-      // merge in the recent segment's matches
-      const merged: Candidate[] = [];
-      let i = 0;
-      while (i < candidates.length || (recentPos < recentMatches.length && recentMatches[recentPos].key >= lo)) {
-        const r = recentPos < recentMatches.length && recentMatches[recentPos].key >= lo ? recentMatches[recentPos] : null;
-        if (r != null && (i >= candidates.length || r.key > candidates[i].key)) {
-          merged.push(r);
-          recentPos++;
-        } else {
-          merged.push(candidates[i++]);
-        }
-      }
-
-      // check candidates against the document store, in order, fetching documents in batches
-      let pos = 0;
-      while (pos < merged.length && results.length < limit) {
-        const want = Math.min(500, Math.ceil((limit - results.length) / Math.max(acceptRate, 0.02)));
-        // (held here, so that they stay available however the cache evicts)
-        const batch = new Map<string, Promise<Map<number, DocTuple>>>();
-        for (let j = pos; j < merged.length && j < pos + want; j++) {
-          const c = merged[j];
-          if (c.doc != null) continue;
-          const p = this.bucketPath(c.seg!, keyOf(c.key));
-          if (!batch.has(p)) batch.set(p, this.bucket(c.seg!, keyOf(c.key)));
-        }
-        await Promise.all(batch.values());
-        opts.signal?.throwIfAborted();
-        let checked = 0;
-        let accepted = 0;
-        for (; pos < merged.length && results.length < limit; pos++) {
-          const c = merged[pos];
-          let doc = c.doc;
-          if (doc == null) {
-            const p = batch.get(this.bucketPath(c.seg!, keyOf(c.key)));
-            if (p == null) break; // not in this batch
-            const bucket = await p;
-            doc = bucket.get(keyOf(c.key)) ?? null;
-            checked++;
-            stats.candidatesChecked++;
-            if (doc == null || !matches(q, { ts: doc[1], tokens: tokenize(doc[2]), fields: doc[3] }, fieldValues)) {
-              stats.candidatesRejected++;
-              continue;
-            }
-            accepted++;
-          }
-          results.push({ id: doc[0], ts: doc[1], text: doc[2], fields: doc[3], payload: doc[4] });
-        }
-        if (checked > 0) acceptRate = Math.max(0.02, accepted / checked);
-      }
+      let merged: Candidate[];
+      [merged, recentPos] = mergeRecent(candidates, recentMatches, recentPos, lo);
+      acceptRate = await this.verify(q, fieldValues, merged, keyOf, results, limit, acceptRate, stats, signal);
 
       if (lo === -Infinity) break;
       hi = lo;
       windowChunks = Math.min(windowChunks * 2, MAX_WINDOW_CHUNKS);
-      opts.signal?.throwIfAborted();
+      signal?.throwIfAborted();
     }
 
     // the cursor is a position in id order...

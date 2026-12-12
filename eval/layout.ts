@@ -3,7 +3,7 @@
 // documents in each segment and the same recent segment, then runs queries against the files with a
 // fresh client per query and reports requests, bytes and rejected candidates.
 //
-// Usage: node eval/layout.ts <state.db> <site dir> [--bulk] [--opts '{"commonMinDf":10}'] [query...]
+// Usage: node eval/layout.ts <state.db> <site dir> [--bulk] [--opt commonMinDf=10 ...] [query...]
 //   --bulk   put all indexed documents in one segment instead
 
 import fs from 'node:fs';
@@ -15,25 +15,25 @@ import { FORMAT, type DocTuple, type Manifest, type SegmentInfo } from '../src/f
 import { SearchIndex } from '../src/client/search.ts';
 import { fsFetch } from '../test/helpers.ts';
 import { OUT } from './common.ts';
+import { parseOptionAssignments } from '../src/build/options.ts';
+import { cli } from './args.ts';
 
-const args = process.argv.slice(2);
-const flag = (name: string) => {
-  const i = args.indexOf(name);
-  if (i < 0) return null;
-  const v = args[i + 1];
-  args.splice(i, 2);
-  return v;
-};
-const bulk = args.includes('--bulk');
-if (bulk) args.splice(args.indexOf('--bulk'), 1);
-const optsJson = flag('--opts');
-const [statePath, site, ...queries] = args;
-if (statePath == null || site == null) throw new Error('usage: node eval/layout.ts <state.db> <site dir> [--bulk] [--opts JSON] [query...]');
+const { values, positionals, fail } = cli("usage: node eval/layout.ts <state.db> <site dir> [--bulk] [--opt name=value ...] [query ...]", {
+  bulk: { type: 'boolean', default: false },
+  opt: { type: 'string', multiple: true, default: [] },
+}, { min: 2, max: Infinity });
+const bulk = values.bulk;
+const [statePath, site, ...queries] = positionals;
+let given: Partial<SegmentOptions> = {};
+try {
+  given = parseOptionAssignments(values.opt);
+} catch (e) {
+  fail((e as Error).message);
+}
 
 const db = new DatabaseSync(statePath, { readOnly: true });
 const stored = JSON.parse((db.prepare(`select v from meta where k = 'options'`).get() as { v: string }).v);
-const opts: SegmentOptions = { ...DEFAULT_SEGMENT_OPTIONS, ...stored, ...(optsJson ? JSON.parse(optsJson) : {}) };
-if (optsJson == null || !('commonMinFraction' in JSON.parse(optsJson))) opts.commonMinFraction ??= DEFAULT_SEGMENT_OPTIONS.commonMinFraction;
+const opts: SegmentOptions = { ...DEFAULT_SEGMENT_OPTIONS, ...stored, ...given };
 
 const groups = new Map<string, DocTuple[]>();
 for (const row of db.prepare('select id, ts, doc, seg from docs where doc is not null and seg is not null order by id').iterate()) {

@@ -13,31 +13,47 @@ import fs from 'node:fs';
 import readline from 'node:readline';
 import { parseArgs } from 'node:util';
 
-import { Indexer, DEFAULT_OPTIONS, type IndexerOptions, type InputDoc } from './build/indexer.ts';
+import { Indexer, DEFAULT_OPTIONS, parseOptionAssignments, type IndexerOptions, type InputDoc } from './build/indexer.ts';
 
-const { values, positionals } = parseArgs({
-  allowPositionals: true,
-  options: {
-    state: { type: 'string' },
-    out: { type: 'string' },
-    option: { type: 'string', multiple: true, default: [] },
-    purge: { type: 'boolean' },
-    help: { type: 'boolean', short: 'h' },
-  },
-});
+const USAGE = `usage: static-search --state <state.db> --out <dir> [--purge] [--option name=value ...] [file.jsonl ...]
+  --state   the build state database (keep it, and the output directory, between runs)
+  --out     the published index's directory
+  --purge   rewrite every segment holding deleted documents or old versions of edited ones
+  --option  an indexer option; options (and defaults): ${Object.entries(DEFAULT_OPTIONS).map(([k, v]) => `${k}=${v}`).join(' ')}
+Reads JSON lines from the files, or stdin if none.`;
 
-if (values.help || values.state == null || values.out == null) {
-  console.error(`usage: static-search --state <state.db> --out <dir> [--purge] [--option name=value ...] [file.jsonl ...]
-  --purge: rewrite every segment holding deleted documents or old versions of edited ones
-options (and defaults): ${Object.entries(DEFAULT_OPTIONS).map(([k, v]) => `${k}=${v}`).join(' ')}`);
-  process.exit(values.help ? 0 : 1);
+function fail(message: string): never {
+  console.error(`${message}\n${USAGE}`);
+  process.exit(1);
 }
 
-const opts: Partial<IndexerOptions> = {};
-for (const o of values.option) {
-  const [k, v] = o.split('=');
-  if (!(k in DEFAULT_OPTIONS)) throw new Error(`unknown option ${k}`);
-  (opts as Record<string, number>)[k] = Number(v);
+let parsed;
+try {
+  parsed = parseArgs({
+    allowPositionals: true,
+    options: {
+      state: { type: 'string' },
+      out: { type: 'string' },
+      option: { type: 'string', multiple: true, default: [] },
+      purge: { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+  });
+} catch (e) {
+  fail((e as Error).message);
+}
+const { values, positionals } = parsed;
+if (values.help) {
+  console.log(USAGE);
+  process.exit(0);
+}
+if (values.state == null || values.out == null) fail('--state and --out are required');
+
+let opts: Partial<IndexerOptions>;
+try {
+  opts = parseOptionAssignments(values.option);
+} catch (e) {
+  fail((e as Error).message);
 }
 
 const indexer = new Indexer(values.state, values.out, opts);

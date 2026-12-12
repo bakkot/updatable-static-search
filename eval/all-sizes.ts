@@ -8,6 +8,9 @@ import { execFileSync } from 'node:child_process';
 import { buildOurs, dirSize } from './build.ts';
 import { readRows, dataFile } from './extract.ts';
 import { OUT } from './common.ts';
+import { cli } from './args.ts';
+
+cli('usage: node eval/all-sizes.ts', {}, { max: 0 });
 
 const BOT = path.join(import.meta.dirname, '..', 'matrix-archive-bot');
 const require = createRequire(path.join(BOT, 'x.js'));

@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
+import { cli, num } from './args.ts';
 
 export interface LogEntry {
   path: string;
@@ -135,8 +136,11 @@ export function startServer(root: string, certDir: string, port = 0): Promise<Se
 const sessions = new Set<http2.ServerHttp2Session>();
 
 if (import.meta.main) {
-  const root = process.argv[2] ?? path.join(import.meta.dirname, '..', 'eval-out', 'site');
-  const s = await startServer(root, path.join(import.meta.dirname, '..', 'eval-out', 'cert'), Number(process.argv[3] ?? 8443));
+  const { values, positionals, fail } = cli('usage: node eval/server.ts [root dir] [--port N (default 8443)]   (env LATENCY: ms, MBPS: Mbit/s)', {
+    port: { type: 'string', default: '8443' },
+  }, { max: 1 });
+  const root = positionals[0] ?? path.join(import.meta.dirname, '..', 'eval-out', 'site');
+  const s = await startServer(root, path.join(import.meta.dirname, '..', 'eval-out', 'cert'), num(values.port, '--port', fail)!);
   s.setNetwork(Number(process.env.LATENCY ?? 0), Number(process.env.MBPS ?? Infinity));
   console.log(`serving ${root} at https://localhost:${s.port}/`);
 }

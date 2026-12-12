@@ -3,7 +3,7 @@
 // and deletes a few random older messages (more than the archive really sees), so that dead lists
 // accumulate and segments get rewritten. At the end, runs the room's queries against the result.
 //
-// Usage: node eval/longrun.ts [tc39|whatwg] [edits per day] [deletes per day]
+// Usage: node eval/longrun.ts [tc39|whatwg] [--edits N] [--deletes N]
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,10 +15,15 @@ import { fsFetch, rng } from '../test/helpers.ts';
 import { readRows } from './extract.ts';
 import { OUT, ROOMS, toDoc } from './common.ts';
 import { QUERIES } from './queries.ts';
+import { cli, num } from './args.ts';
 
-const room = ROOMS[process.argv[2] ?? 'tc39'] ?? process.argv[2];
-const EDITS = Number(process.argv[3] ?? 5);
-const DELETES = Number(process.argv[4] ?? 2);
+const { values, positionals, fail } = cli('usage: node eval/longrun.ts [tc39|whatwg] [--edits N (default 5)] [--deletes N (default 2)]', {
+  edits: { type: 'string', default: '5' },
+  deletes: { type: 'string', default: '2' },
+}, { max: 1 });
+const room = ROOMS[positionals[0] ?? 'tc39'] ?? positionals[0];
+const EDITS = num(values.edits, '--edits', fail)!;
+const DELETES = num(values.deletes, '--deletes', fail)!;
 const DIR = path.join(OUT, 'longrun', room);
 const out = path.join(DIR, 'site');
 

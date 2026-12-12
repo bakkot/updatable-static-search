@@ -5,18 +5,27 @@ import path from 'node:path';
 import fs from 'node:fs';
 
 import { buildOurs } from './build.ts';
+import { parseOptionAssignments } from '../src/build/options.ts';
 import { readRows } from './extract.ts';
 import { OUT, ROOMS } from './common.ts';
 import { QUERIES } from './queries.ts';
 import { measure } from './cost.ts';
 import { sizes } from './sizes.ts';
+import { cli } from './args.ts';
 
-const room = ROOMS[process.argv[2]] ?? process.argv[2];
+const { positionals, fail } = cli("usage: node eval/tune.ts tc39|whatwg 'name=value,name=value' ...   ('' for the defaults)", {}, { min: 2, max: Infinity });
+const room = ROOMS[positionals[0]] ?? positionals[0];
+const specs = positionals.slice(1).map(spec => {
+  try {
+    return [spec, parseOptionAssignments(spec.split(',').filter(Boolean))] as const;
+  } catch (e) {
+    return fail((e as Error).message);
+  }
+});
 const rows = readRows(room);
 console.log('| options | MB | files | manifest KB | warm req | warm KB | warm max chain | warm ms (sum) | cold KB | cold ms (sum) |');
 console.log('|---|---|---|---|---|---|---|---|---|---|');
-for (const spec of process.argv.slice(3)) {
-  const opts = Object.fromEntries(spec.split(',').filter(Boolean).map(kv => [kv.split('=')[0], Number(kv.split('=')[1])]));
+for (const [spec, opts] of specs) {
   const dir = path.join(OUT, 'tune', room, spec || 'default');
   buildOurs(room, rows, opts, dir, path.join(OUT, 'tune', room, (spec || 'default') + '.db')).close();
   const s = sizes(dir);

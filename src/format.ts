@@ -3,11 +3,12 @@
 // Layout of a published index (all paths relative to its base URL):
 //
 //   manifest.json          lists everything else
-//   recent.json            the recent segment: newest documents (and new versions of edited ones),
-//                          unindexed; the client indexes them in memory
+//   recent.json            the recent segment: newest documents, and new versions of edited ones
+//                          (however old), unindexed; the client indexes them in memory
 //   fields/<name>.json     the values of a filterable field, with aliases, for resolving `author:…`
 //   seg/<hash>/            an immutable indexed segment:
-//     t<n>.bin             dictionary blocks (the manifest has each block's first term)
+//     t<n>.bin             dictionary blocks (the manifest has a separator for each block: a string
+//                          no greater than its first term, and greater than every term before it)
 //     p<n>.bin             posting packs: posting chunks of several terms, referenced from the dictionary
 //     d<bucket>.bin        document store: the segment's documents with id >> bucketBits == bucket (base 36)
 //     ts.bin               timestamp range of each group of 2^tsGroupBits ids, for date filters
@@ -62,8 +63,8 @@ export interface SegmentInfo {
   dead: number[];
 }
 
-// [id, ts, text, fields, payload]
-export type DocTuple = [number, number, string, Record<string, string[]>, unknown];
+// A document, as stored in the recent segment and document buckets.
+export type DocTuple = [id: number, ts: number, text: string, fields: Record<string, string[]>, payload: unknown];
 
 export interface FieldValues {
   version: string;
@@ -107,14 +108,12 @@ export interface ChunkRef {
   minId: number;
 }
 
-export interface DictEntry {
+// A dictionary entry has its postings either inline (ids, newest first) or in chunks.
+export type DictEntry = {
   term: string;
   df: number;
   common: boolean;
-  // ids newest first, if stored inline
-  ids: number[] | null;
-  chunks: ChunkRef[] | null;
-}
+} & ({ ids: number[]; chunks: null } | { ids: null; chunks: ChunkRef[] });
 
 export function encodePostings(w: ByteWriter, idsDesc: ArrayLike<number>, start = 0, end = idsDesc.length): void {
   w.varint(idsDesc[start]);
@@ -143,10 +142,10 @@ export function encodeDictEntry(w: ByteWriter, prev: string, e: DictEntry): void
   w.varint(p);
   w.string(e.term.slice(p));
   w.varint(e.df * 4 + (e.common ? 2 : 0) + (e.ids != null ? 1 : 0));
-  if (e.ids != null) {
+  if (e.chunks == null) {
     encodePostings(w, e.ids);
   } else {
-    const chunks = e.chunks!;
+    const chunks = e.chunks;
     w.varint(chunks.length);
     let prevMin = 0;
     for (const [i, c] of chunks.entries()) {

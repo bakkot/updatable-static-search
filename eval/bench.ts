@@ -16,6 +16,7 @@ import { buildBench } from './bench/build.ts';
 import { OUT, ROOMS, SITE } from './common.ts';
 import { QUERIES } from './queries.ts';
 import { toFtsQuery } from './compare.ts';
+import { cli } from './args.ts';
 
 export interface Measure {
   requests: number;
@@ -93,8 +94,10 @@ export async function benchFts5(chrome: Chrome, server: Server, room: string, q:
 }
 
 async function main() {
-  const room = ROOMS[process.argv[2]] ?? process.argv[2];
-  const engines = process.argv.slice(3).length > 0 ? process.argv.slice(3) : ['ours', 'fts5'];
+  const { positionals, fail } = cli('usage: node eval/bench.ts tc39|whatwg [ours|fts5 ...]   (CHROME: path to Chrome)', {}, { min: 1, max: 3 });
+  const room = ROOMS[positionals[0]] ?? positionals[0];
+  const engines = positionals.length > 1 ? positionals.slice(1) : ['ours', 'fts5'];
+  for (const e of engines) if (e !== 'ours' && e !== 'fts5') fail(`unknown engine ${e}`);
   buildBench();
   const server = await startServer(SITE, path.join(OUT, 'cert'));
   const chrome = await Chrome.launch();

@@ -2,6 +2,7 @@
 // Usage: node eval/sizes.ts <index dir>
 import fs from 'node:fs';
 import path from 'node:path';
+import { cli } from './args.ts';
 
 export function sizes(dir: string): Record<string, { bytes: number; files: number }> {
   const out: Record<string, { bytes: number; files: number }> = {};
@@ -19,7 +20,7 @@ export function sizes(dir: string): Record<string, { bytes: number; files: numbe
 }
 
 if (import.meta.main) {
-  const s = sizes(process.argv[2]);
+  const s = sizes(cli('usage: node eval/sizes.ts <index dir>', {}, { min: 1, max: 1 }).positionals[0]);
   let total = 0;
   for (const [k, v] of Object.entries(s)) {
     total += v.bytes;

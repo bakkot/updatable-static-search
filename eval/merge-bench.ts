@@ -1,7 +1,8 @@
 // Merges the "ours" columns of one benchmark table with the FTS5 columns of another.
 // Usage: node eval/merge-bench.ts <ours.md> <full.md>
 import fs from 'node:fs';
-const [oursFile, fullFile] = process.argv.slice(2);
+import { cli } from './args.ts';
+const [oursFile, fullFile] = cli('usage: node eval/merge-bench.ts <ours.md> <full.md>', {}, { min: 2, max: 2 }).positionals;
 const rows = (f: string) => fs.readFileSync(f, 'utf8').split('\n').filter(l => l.startsWith('| `'));
 const full = new Map(rows(fullFile).map(l => [l.split(' | ')[0], l.split('|')]));
 const lines = fs.readFileSync(oursFile, 'utf8').split('\n').filter(l => l !== '');

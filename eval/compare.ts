@@ -16,6 +16,7 @@ import { readRows, type Row } from './extract.ts';
 import { ROOMS, roomDir } from './common.ts';
 import { fts5DbPath, oursStatePath } from './build.ts';
 import { QUERIES } from './queries.ts';
+import { cli } from './args.ts';
 
 const EXHAUSTIVE = 5000;
 const PAGE = 25;
@@ -121,7 +122,8 @@ export async function compareAll(index: SearchIndex, base: Baseline, toRowid: Ma
 }
 
 async function main() {
-  const room = ROOMS[process.argv[2]] ?? process.argv[2];
+  const { positionals } = cli('usage: node eval/compare.ts tc39|whatwg', {}, { min: 1, max: 1 });
+  const room = ROOMS[positionals[0]] ?? positionals[0];
   const rows = readRows(room);
   const base = openBaseline(room, rows);
   const toRowid = idToRowid(oursStatePath(room), rows);

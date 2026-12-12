@@ -11,6 +11,7 @@ import { SearchIndex } from '../src/client/search.ts';
 import type { FetchFn, FetchLogEntry } from '../src/client/fetcher.ts';
 import { ROOMS, roomDir } from './common.ts';
 import { QUERIES } from './queries.ts';
+import { cli } from './args.ts';
 
 // A network where every request takes `latency` ms plus its share of a link of `rate` bytes/ms.
 export function simulatedFetch(root: string, latency: number, rate: number): FetchFn {
@@ -80,8 +81,9 @@ export function chainLength(log: FetchLogEntry[]): number {
 }
 
 async function main() {
-  const room = ROOMS[process.argv[2]] ?? process.argv[2];
-  const dir = process.argv[3] ?? path.join(roomDir(room), 'idx');
+  const { positionals } = cli('usage: node eval/cost.ts tc39|whatwg [index dir]', {}, { min: 1, max: 2 });
+  const room = ROOMS[positionals[0]] ?? positionals[0];
+  const dir = positionals[1] ?? path.join(roomDir(room), 'idx');
   console.log(`| Query | results | warm: requests | KB | chain | ms | cold: requests | KB | chain | ms |`);
   console.log(`|---|---|---|---|---|---|---|---|---|---|`);
   for (const q of QUERIES[room]) {

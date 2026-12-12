@@ -8,9 +8,10 @@
     "node": ">=23.6"
   },
   "scripts": {
-    "test": "node --test 'test/**/*.test.ts'",
+    "test": "node --test 'test/*.test.ts'",
     "typecheck": "tsc --noEmit",
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && esbuild src/client/browser.ts --bundle --minify --format=esm --outfile=dist/search-client.min.js"
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && esbuild src/client/browser.ts --bundle --minify --format=esm --outfile=dist/search-client.min.js",
+    "test:dist": "npm run build && node --test 'test/dist/*.test.mjs'"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
