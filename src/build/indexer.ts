@@ -20,6 +20,7 @@ import crypto from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 
 import { writeSegment, sha, DEFAULT_SEGMENT_OPTIONS, type SegmentOptions } from './segment.ts';
+import { FIELD_NAME_RE, RESERVED_FIELD_NAMES } from '../query.ts';
 import { FORMAT, type DocTuple, type Manifest, type SegmentInfo, type Versioned } from '../format.ts';
 
 export type FieldInput = string | { value: string; aliases?: string[] };
@@ -83,8 +84,9 @@ export class Indexer {
       create table if not exists meta (k text primary key, v text) without rowid;
       -- seg: the segment holding the live version, or null for the recent segment
       -- doc: JSON [text, fields, payload], or null if deleted
+      -- aliases: JSON [field, value, alias][] of the live version (a value is its own alias), or null
       create table if not exists docs (
-        id integer primary key, key text unique, ts integer not null, hash text, doc text, seg text
+        id integer primary key, key text unique, ts integer not null, hash text, doc text, seg text, aliases text
       );
       create index if not exists docs_seg on docs(seg);
       create table if not exists segs (
@@ -92,8 +94,14 @@ export class Indexer {
       );
       -- every id with a version in each segment, live or not
       create table if not exists members (seg text, id integer, primary key (seg, id)) without rowid;
-      create table if not exists aliases (field text, value text, alias text, primary key (field, value, alias)) without rowid;
+      -- n: how many live documents give the alias
+      create table if not exists aliases (field text, value text, alias text, n integer not null, primary key (field, value, alias)) without rowid;
     `);
+    const docCols = (this.db.prepare('pragma table_info(docs)').all() as { name: string }[]).map(c => c.name);
+    const aliasCols = (this.db.prepare('pragma table_info(aliases)').all() as { name: string }[]).map(c => c.name);
+    if (!docCols.includes('aliases') || !aliasCols.includes('n')) {
+      throw new Error(`${statePath} was made by an older version of this library; rebuild it from the source documents`);
+    }
     const stored = this.getMeta('options');
     if (stored != null) {
       const s = JSON.parse(stored) as IndexerOptions;
@@ -106,11 +114,13 @@ export class Indexer {
     }
     this.setMeta('options', JSON.stringify(this.opts));
     this.stmts = {
-      byKey: this.db.prepare('select id, hash, doc from docs where key = ?'),
-      insert: this.db.prepare('insert into docs (id, key, ts, hash, doc, seg) values (?, ?, ?, ?, ?, null)'),
-      update: this.db.prepare('update docs set ts = ?, hash = ?, doc = ?, seg = null where id = ?'),
-      remove: this.db.prepare('update docs set hash = null, doc = null, seg = null where id = ?'),
-      alias: this.db.prepare('insert or ignore into aliases (field, value, alias) values (?, ?, ?)'),
+      byKey: this.db.prepare('select id, hash, doc, aliases from docs where key = ?'),
+      insert: this.db.prepare('insert into docs (id, key, ts, hash, doc, seg, aliases) values (?, ?, ?, ?, ?, null, ?)'),
+      update: this.db.prepare('update docs set ts = ?, hash = ?, doc = ?, seg = null, aliases = ? where id = ?'),
+      remove: this.db.prepare('update docs set hash = null, doc = null, seg = null, aliases = null where id = ?'),
+      aliasInc: this.db.prepare('insert into aliases (field, value, alias, n) values (?, ?, ?, 1) on conflict do update set n = n + 1 returning n'),
+      aliasDec: this.db.prepare('update aliases set n = n - 1 where field = ? and value = ? and alias = ? returning n'),
+      aliasDel: this.db.prepare('delete from aliases where field = ? and value = ? and alias = ?'),
     };
   }
 
@@ -139,6 +149,24 @@ export class Indexer {
     }
   }
 
+  // Adds (+1) or removes (-1) a document's aliases; returns whether the set of aliases changed.
+  private countAliases(json: string | null, delta: 1 | -1): boolean {
+    if (json == null) return false;
+    let changed = false;
+    for (const [f, v, a] of JSON.parse(json) as [string, string, string][]) {
+      if (delta > 0) {
+        if (Number((this.stmts.aliasInc.get(f, v, a) as { n: number }).n) === 1) changed = true;
+      } else {
+        const row = this.stmts.aliasDec.get(f, v, a) as { n: number } | undefined;
+        if (row != null && Number(row.n) <= 0) {
+          this.stmts.aliasDel.run(f, v, a);
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
   // Adds or replaces documents. Documents whose key exists keep their id; unchanged ones are ignored.
   upsert(docs: InputDoc[]): { added: number; updated: number; unchanged: number } {
     const counts = { added: 0, updated: 0, unchanged: 0 };
@@ -149,30 +177,32 @@ export class Indexer {
       let aliasesChanged = false;
       for (const d of sorted) {
         const fields: Record<string, string[]> = {};
+        const aliasSet = new Set<string>();
         for (const [name, input] of Object.entries(d.fields ?? {})) {
-          if (!/^[a-z][a-z0-9_]*$/.test(name)) throw new Error(`bad field name "${name}"`);
+          if (!FIELD_NAME_RE.test(name) || RESERVED_FIELD_NAMES.includes(name)) throw new Error(`bad field name "${name}"`);
           const list = Array.isArray(input) ? input : [input];
           fields[name] = list.map(v => (typeof v === 'string' ? v : v.value));
           for (const v of list) {
-            if (typeof v === 'string') continue;
-            for (const a of v.aliases ?? []) {
-              if ((this.stmts.alias.run(name, v.value, a).changes as number) > 0) aliasesChanged = true;
-            }
-          }
-          for (const v of fields[name]) {
-            if ((this.stmts.alias.run(name, v, v).changes as number) > 0) aliasesChanged = true;
+            const value = typeof v === 'string' ? v : v.value;
+            aliasSet.add(JSON.stringify([name, value, value]));
+            if (typeof v !== 'string') for (const a of v.aliases ?? []) aliasSet.add(JSON.stringify([name, value, a]));
           }
         }
         const json = JSON.stringify([d.text, fields, d.payload ?? null]);
-        const hash = sha(d.ts + '\0' + json).slice(0, 16);
-        const existing = d.key == null ? undefined : (this.stmts.byKey.get(d.key) as { id: number; hash: string | null } | undefined);
+        const aliases = `[${[...aliasSet].sort().join(',')}]`;
+        const hash = sha(d.ts + '\0' + json + '\0' + aliases).slice(0, 16);
+        const existing = d.key == null ? undefined : (this.stmts.byKey.get(d.key) as { id: number; hash: string | null; aliases: string | null } | undefined);
         if (existing == null) {
-          this.stmts.insert.run(nextId++, d.key ?? null, d.ts, hash, json);
+          this.stmts.insert.run(nextId++, d.key ?? null, d.ts, hash, json, aliases);
+          if (this.countAliases(aliases, 1)) aliasesChanged = true;
           counts.added++;
         } else if (existing.hash === hash) {
           counts.unchanged++;
         } else {
-          this.stmts.update.run(d.ts, hash, json, existing.id);
+          // count the new aliases first, so that ones in both versions don't come and go
+          if (this.countAliases(aliases, 1)) aliasesChanged = true;
+          if (this.countAliases(existing.aliases, -1)) aliasesChanged = true;
+          this.stmts.update.run(d.ts, hash, json, aliases, existing.id);
           counts.updated++;
         }
       }
@@ -186,13 +216,16 @@ export class Indexer {
   delete(keys: string[]): number {
     let n = 0;
     this.transaction(() => {
+      let aliasesChanged = false;
       for (const k of keys) {
-        const row = this.stmts.byKey.get(k) as { id: number; doc: string | null } | undefined;
+        const row = this.stmts.byKey.get(k) as { id: number; doc: string | null; aliases: string | null } | undefined;
         if (row != null && row.doc != null) {
+          if (this.countAliases(row.aliases, -1)) aliasesChanged = true;
           this.stmts.remove.run(row.id);
           n++;
         }
       }
+      if (aliasesChanged) this.setMeta('fieldsDirty', '1');
     });
     return n;
   }

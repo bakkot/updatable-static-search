@@ -199,3 +199,80 @@ test('a recent segment newer than the manifest makes the client reload the manif
   assert.deepEqual(page.results.map(r => r.text), ['second version']);
   indexer.close();
 });
+
+test('field values and aliases follow the live documents', async () => {
+  const dir = tmpDir('aliases');
+  const out = path.join(dir, 'out');
+  const indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 3 });
+  assert.throws(() => indexer.upsert([{ ts: 0, text: 'x', fields: { before: 'x' } }]), /bad field name/);
+  assert.throws(() => indexer.upsert([{ ts: 0, text: 'x', fields: { User: 'x' } }]), /bad field name/);
+  const author = (value: string, ...aliases: string[]) => ({ author: { value, aliases } });
+  indexer.upsert([
+    { key: 'a', ts: 1, text: 'hello', fields: author('bob') },
+    { key: 'b', ts: 2, text: 'hello', fields: author('bobby', 'robert') },
+    { key: 'c', ts: 3, text: 'hello', fields: author('carol', 'cc') },
+    { key: 'd', ts: 4, text: 'hello', fields: author('carol', 'cc') },
+    { key: 'e', ts: 5, text: 'hello', fields: { room_2: 'lobby' } },
+  ]);
+  indexer.publish();
+  const values = async () => {
+    const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+    return Object.fromEntries(await Promise.all(index.fieldNames.map(async f => [f, await index.fieldValues(f)])));
+  };
+  assert.deepEqual(await values(), {
+    author: [['bob', []], ['bobby', ['robert']], ['carol', ['cc']]],
+    room_2: [['lobby', []]],
+  });
+  const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+  assert.deepEqual((await index.search('room_2:lobby')).results.map(r => r.id), [4]);
+  assert.deepEqual((await index.search('author:bob')).results.map(r => r.id), [0]);
+
+  // deleting the only document by bob makes author:bob find bobby; an alias-only edit is an edit;
+  // an alias stays while any live document gives it
+  indexer.delete(['a', 'e']);
+  assert.deepEqual(indexer.upsert([{ key: 'b', ts: 2, text: 'hello', fields: author('bobby', 'rob') }]).updated, 1);
+  indexer.upsert([{ key: 'c', ts: 3, text: 'hello', fields: author('carol') }]);
+  indexer.publish();
+  assert.deepEqual(await values(), { author: [['bobby', ['rob']], ['carol', ['cc']]] });
+  const fresh = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+  assert.deepEqual((await fresh.search('author:bob')).results.map(r => r.id), [1]);
+  assert.deepEqual(fs.readdirSync(path.join(out, 'fields')), ['author.json']);
+
+  indexer.upsert([{ key: 'd', ts: 4, text: 'hello', fields: author('carol') }]);
+  indexer.publish();
+  assert.deepEqual(await values(), { author: [['bobby', ['rob']], ['carol', []]] });
+  indexer.close();
+});
+
+// Results are in id order. Ids follow timestamps within a batch, but a document added in a later
+// batch with an older timestamp, or an edit that changes a timestamp, is out of timestamp order. This
+// is accepted (sources are expected to arrive in roughly chronological order); what matters is that
+// pagination still returns every match exactly once.
+test('late arrivals and timestamp-changing edits are found, in id order', async () => {
+  const dir = tmpDir('late');
+  const out = path.join(dir, 'out');
+  const indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 4, mergeFactor: 2 });
+  for (let b = 0; b < 6; b++) {
+    const docs: InputDoc[] = [];
+    for (let i = 0; i < 3; i++) docs.push({ key: `${b}/${i}`, ts: b % 2 === 0 ? 100 * b + i : 5, text: `word ${b} ${i}` });
+    indexer.upsert(docs);
+    indexer.publish();
+  }
+  indexer.upsert([{ key: '0/0', ts: 10_000, text: 'word moved' }]);
+  indexer.publish();
+  const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+  for (const order of ['newest', 'oldest'] as const) {
+    const got: number[] = [];
+    let cursor: number | null = null;
+    do {
+      const p = await index.search('word', { order, limit: 4, cursor });
+      got.push(...p.results.map(r => r.id));
+      cursor = p.cursor;
+    } while (cursor != null);
+    const want = Array.from({ length: 18 }, (_, i) => i);
+    assert.deepEqual(got, order === 'oldest' ? want : want.reverse());
+  }
+  assert.deepEqual((await index.search('word after:1970-01-01 before:1970-01-01')).results, []);
+  assert.deepEqual((await index.search('moved')).results.map(r => r.ts), [10_000]);
+  indexer.close();
+});

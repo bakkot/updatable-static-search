@@ -42,6 +42,9 @@ test('prefixes, fields, dates', () => {
   assert.deepEqual(parseQuery('foo:bar', ['author']).phrases, [{ tokens: ['foo', 'bar'], prefixLast: false }]);
   assert.deepEqual(parseQuery('author:"Some Name"', ['author']).fields, [{ field: 'author', value: 'Some Name' }]);
   assert.deepEqual(parseQuery('"array proto"*').phrases, [{ tokens: ['array', 'proto'], prefixLast: true }]);
+  // field names may have digits and underscores
+  assert.deepEqual(parseQuery('user_id2:bob', ['user_id2']).fields, [{ field: 'user_id2', value: 'bob' }]);
+  assert.deepEqual(parseQuery('user_id2:bob', ['user_id2']).clauses, []);
 });
 
 test('field value resolution', () => {

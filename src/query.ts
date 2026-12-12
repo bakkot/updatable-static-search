@@ -18,6 +18,11 @@ export const MIN_PREFIX = 3;
 
 export class QueryError extends Error {}
 
+// Field names: lowercase ASCII letters, digits and underscores, starting with a letter. The date
+// operators can't be field names.
+export const FIELD_NAME_RE = /^[a-z][a-z0-9_]*$/;
+export const RESERVED_FIELD_NAMES: readonly string[] = ['after', 'before', 'during'];
+
 export interface Clause {
   token: string;
   prefix: boolean;
@@ -44,7 +49,7 @@ export interface ParsedQuery {
   before: number | null;
 }
 
-const PART_RE = /([A-Za-z]+):(?:"([^"]*)"?|(\S*))|"([^"]*)"?(\*?)|(\S+)/g;
+const PART_RE = /([A-Za-z][A-Za-z0-9_]*):(?:"([^"]*)"?|(\S*))|"([^"]*)"?(\*?)|(\S+)/g;
 const DATE_RE = /^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?$/;
 
 export function parseQuery(input: string, fieldNames: readonly string[] = []): ParsedQuery {
