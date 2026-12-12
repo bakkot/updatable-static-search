@@ -2,7 +2,7 @@
 
 Client-side search for large static sites with incremental updates, e.g. chatlogs. If you're fine rebuilding the whole index whenever something changes, you should probably use something like [Pagefind](https://pagefind.app/).
 
-Built for [matrix-archive-bot](https://github.com/bakkot/matrix-archive-bot). On an archive of 1.08 million chat messages, the published index is 83 MB and a typical query takes 3 round trips once the manifest is loaded (0.15–0.3 s at 40 ms latency). In a busy room updated every five minutes, a typical update, published with git, pushes under 1 KB.
+Built for [matrix-archive-bot](https://github.com/bakkot/matrix-archive-bot). On an archive of 1.08 million chat messages, the published index is 83 MB on disk. A search downloads about 120 KB (7 KB of code, 25–45 KB to open the index, ~85 KB for the query itself; later searches ~60 KB). The first query takes 4 round trips and later ones 3, under half a second on a decent connection. An update pushes under 1 KB. (All figures are typical; unusual queries can take several times as much.)
 
 Requires Node 24+ to build (it uses `node:sqlite` and `using`); the client runs in any modern browser (it uses `fetch` and `DecompressionStream`).
 
