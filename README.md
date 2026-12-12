@@ -91,7 +91,7 @@ There is also a CLI, which reads JSON lines (`{"key":…, "ts":…, "text":…}`
 from files or stdin, applies them, and publishes:
 
 ```sh
-node dist/cli.js --state state/search.db --out site/search updates.jsonl   # in a checkout
+node src/cli.ts --state state/search.db --out site/search updates.jsonl    # in a checkout
 static-search --state state/search.db --out site/search updates.jsonl      # once installed
 ```
 
