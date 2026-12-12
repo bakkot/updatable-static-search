@@ -53,7 +53,8 @@ deletions included (e.g. commit with `git add -A` and push). If the upload isn't
 ```ts
 import { Indexer } from 'static-search/build';
 
-// the state database, and the output directory; closed at the end of the block
+// takes the state database, and the output directory
+// if you don't use the `using` syntax, you must manually call `indexer.close()` when you're done with it
 using indexer = new Indexer('state/search.db', 'site/search');
 indexer.upsert([
   {
