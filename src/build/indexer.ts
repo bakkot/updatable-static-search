@@ -20,7 +20,7 @@ import crypto from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 
 import { writeSegment, sha, DEFAULT_SEGMENT_OPTIONS, type SegmentOptions } from './segment.ts';
-import { FORMAT, type DocTuple, type FieldValues, type Manifest, type SegmentInfo } from '../format.ts';
+import { FORMAT, type DocTuple, type Manifest, type SegmentInfo, type Versioned } from '../format.ts';
 
 export type FieldInput = string | { value: string; aliases?: string[] };
 
@@ -277,16 +277,17 @@ export class Indexer {
 
     // the recent segment, one document per line so that git can delta-compress successive versions
     const recentDocs = this.loadDocs('seg is null');
-    let recentPath: string | null = null;
+    let recent: Versioned | null = null;
     if (recentDocs.length > 0) {
-      const body = '{"docs":[\n' + recentDocs.map(d => JSON.stringify(d)).join(',\n') + '\n]}\n';
-      recentPath = `recent/${sha(body).slice(0, 16)}/docs.json`;
-      writeFileAtomic(path.join(this.out, recentPath), body);
+      const lines = recentDocs.map(d => JSON.stringify(d)).join(',\n');
+      const version = sha(lines).slice(0, 16);
+      recent = { path: 'recent.json', version };
+      writeFileAtomic(path.join(this.out, recent.path), `{"version":"${version}","docs":[\n${lines}\n]}\n`);
     }
 
     // field values and aliases
-    const fields: Record<string, string> = JSON.parse(this.getMeta('fields') ?? '{}');
-    if (this.getMeta('fieldsDirty') != null || Object.values(fields).some(p => !fs.existsSync(path.join(this.out, p)))) {
+    const fields: Record<string, Versioned> = JSON.parse(this.getMeta('fields') ?? '{}');
+    if (this.getMeta('fieldsDirty') != null || Object.values(fields).some(f => !fs.existsSync(path.join(this.out, f.path)))) {
       const byField = new Map<string, Map<string, string[]>>();
       for (const row of this.db.prepare('select field, value, alias from aliases order by field, value, alias').iterate()) {
         const f = row.field as string;
@@ -297,10 +298,10 @@ export class Indexer {
       }
       for (const k of Object.keys(fields)) delete fields[k];
       for (const [f, m] of byField) {
-        const values: FieldValues = { values: [...m.entries()] };
-        const body = '{"values":[\n' + values.values.map(v => JSON.stringify(v)).join(',\n') + '\n]}\n';
-        fields[f] = `fields/${sha(body).slice(0, 16)}/${f}.json`;
-        writeFileAtomic(path.join(this.out, fields[f]), body);
+        const lines = [...m.entries()].map(v => JSON.stringify(v)).join(',\n');
+        const version = sha(lines).slice(0, 16);
+        fields[f] = { path: `fields/${f}.json`, version };
+        writeFileAtomic(path.join(this.out, fields[f].path), `{"version":"${version}","values":[\n${lines}\n]}\n`);
       }
       this.setMeta('fields', JSON.stringify(fields));
       this.db.prepare(`delete from meta where k = 'fieldsDirty'`).run();
@@ -317,16 +318,20 @@ export class Indexer {
       format: FORMAT,
       published: Date.now(),
       bucketBits: this.opts.bucketBits,
-      recent: recentPath,
+      recent,
       fields,
       segments,
     };
     writeFileAtomic(path.join(this.out, 'manifest.json'), stringifyManifest(manifest));
 
     // remove files the manifest no longer references
-    const keep = new Set<string>([...segments.map(s => s.path), ...Object.values(fields).map(dirOf), ...(recentPath ? [dirOf(recentPath)] : [])]);
+    const keep = new Set<string>([...segments.map(s => s.path), ...Object.values(fields).map(f => f.path)]);
     const removedFiles: string[] = [];
-    for (const top of ['seg', 'recent', 'fields']) {
+    if (recent == null && fs.existsSync(path.join(this.out, 'recent.json'))) {
+      fs.rmSync(path.join(this.out, 'recent.json'));
+      removedFiles.push('recent.json');
+    }
+    for (const top of ['seg', 'fields']) {
       const d = path.join(this.out, top);
       if (!fs.existsSync(d)) continue;
       for (const name of fs.readdirSync(d)) {
@@ -339,10 +344,6 @@ export class Indexer {
     }
     return { manifest, flushed, merged, removedFiles };
   }
-}
-
-function dirOf(p: string): string {
-  return p.slice(0, p.lastIndexOf('/'));
 }
 
 function writeFileAtomic(file: string, body: string | Uint8Array): void {

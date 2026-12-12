@@ -8,7 +8,7 @@ import zlib from 'node:zlib';
 import { ByteWriter } from '../bytes.ts';
 import { tokenize } from '../tokenizer.ts';
 import {
-  bucketName, encodeDictEntry, encodePostings, encodeTsIndex, fieldTerm,
+  bigramTerm, bucketName, encodeDictEntry, encodePostings, encodeTsIndex, fieldTerm,
   type ChunkRef, type DictEntry, type DocTuple, type SegmentInfo,
 } from '../format.ts';
 
@@ -22,14 +22,20 @@ export interface SegmentOptions {
   chunkBytes: number;
   // target size of a posting pack (a file holding several chunks)
   packBytes: number;
+  // index bigrams of this many of the segment's most frequent words...
+  commonWords: number;
+  // ... among those in at least this many documents
+  commonMinDf: number;
 }
 
 export const DEFAULT_SEGMENT_OPTIONS: SegmentOptions = {
-  bucketBits: 7,
-  dictBlockBytes: 24 * 1024,
+  bucketBits: 6,
+  dictBlockBytes: 8 * 1024,
   inlineBytes: 48,
   chunkBytes: 8 * 1024,
   packBytes: 16 * 1024,
+  commonWords: 1000,
+  commonMinDf: 4,
 };
 
 export function compress(buf: Uint8Array | string): Buffer {
@@ -74,10 +80,23 @@ export function writeSegment(root: string, docs: DocTuple[], opts: SegmentOption
     if (list == null) postings.set(term, (list = []));
     if (list[list.length - 1] !== id) list.push(id);
   };
-  for (const [id, , text, fields] of docs) {
-    for (const t of new Set(tokenize(text))) add(t, id);
+  const tokens = docs.map(d => tokenize(d[2]));
+  for (const [i, [id, , , fields]] of docs.entries()) {
+    for (const t of tokens[i]) add(t, id);
     for (const [field, values] of Object.entries(fields)) {
       for (const v of values) add(fieldTerm(field, v), id);
+    }
+  }
+  const common = new Set(
+    [...postings].filter(([t, ids]) => t.charCodeAt(0) > 2 && ids.length >= opts.commonMinDf)
+      .sort((a, b) => b[1].length - a[1].length || (a[0] < b[0] ? -1 : 1))
+      .slice(0, opts.commonWords)
+      .map(([t]) => t),
+  );
+  for (const [i, [id]] of docs.entries()) {
+    const t = tokens[i];
+    for (let j = 0; j + 1 < t.length; j++) {
+      if (common.has(t[j]) && common.has(t[j + 1])) add(bigramTerm(t[j], t[j + 1]), id);
     }
   }
   const terms = [...postings.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -103,7 +122,7 @@ export function writeSegment(root: string, docs: DocTuple[], opts: SegmentOption
     encodePostings(all, ids);
     let entry: DictEntry;
     if (all.length <= opts.inlineBytes) {
-      entry = { term, df: ids.length, ids, chunks: null };
+      entry = { term, df: ids.length, common: common.has(term), ids, chunks: null };
     } else {
       const chunks: ChunkRef[] = [];
       let start = 0;
@@ -121,11 +140,11 @@ export function writeSegment(root: string, docs: DocTuple[], opts: SegmentOption
         chunks.push({ pack: packs, offset, length: pack.length - offset, count: end - start, maxId: ids[start], minId: ids[end - 1] });
         start = end;
       }
-      entry = { term, df: ids.length, ids: null, chunks };
+      entry = { term, df: ids.length, common: common.has(term), ids: null, chunks };
     }
     if (dict.length === 0 || block.length >= opts.dictBlockBytes) {
       if (dict.length > 0) flushBlock();
-      dict.push(term);
+      dict.push(separator(prevTerm, term));
       prevTerm = '';
     }
     encodeDictEntry(block, prevTerm, entry);
@@ -149,6 +168,13 @@ export function writeSegment(root: string, docs: DocTuple[], opts: SegmentOption
     fs.renameSync(tmp, dir);
   }
   return { path: rel, docs: docs.length, minId: docs[0][0], maxId: docs[docs.length - 1][0], dict };
+}
+
+// the shortest prefix of `term` which is greater than `prev`
+function separator(prev: string, term: string): string {
+  let i = 0;
+  while (i < prev.length && prev.charCodeAt(i) === term.charCodeAt(i)) i++;
+  return term.slice(0, i + 1);
 }
 
 function varintSize(n: number): number {

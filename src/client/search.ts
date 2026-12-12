@@ -8,6 +8,8 @@
 //    clause (the one with fewest remaining postings): its candidates are exactly known. Chunks of the
 //    other clauses are fetched only if they can contain a candidate; those that will very likely be
 //    needed are fetched speculatively alongside the lead's chunks, saving a round trip.
+//    Phrases add a clause per adjacent pair of words: bigrams of common words are indexed, so a rare
+//    phrase of common words ("spec the") doesn't mean checking every document with both words.
 // 3. Check surviving candidates against the document store, in order, until the page is full. The
 //    store is authoritative: this is where phrases, date ranges and (for safety) every other part of
 //    the query are checked. Stale postings of edited or deleted documents are dropped earlier, by the
@@ -18,8 +20,8 @@
 
 import { ByteReader, decoder } from '../bytes.ts';
 import {
-  bucketName, decodeDictBlock, decodePostings, decodeTsIndex, fieldTerm,
-  type ChunkRef, type DictEntry, type DocTuple, type FieldValues, type Manifest, type SegmentInfo,
+  bigramTerm, bucketName, decodeDictBlock, decodePostings, decodeTsIndex, fieldTerm,
+  type ChunkRef, type DictEntry, type DocTuple, type FieldValues, type Manifest, type RecentSegment, type SegmentInfo,
 } from '../format.ts';
 import { matches, parseQuery, resolveFieldValue, QueryError, type FieldFilter, type ParsedQuery } from '../query.ts';
 import { tokenize } from '../tokenizer.ts';
@@ -135,10 +137,10 @@ export class SearchIndex {
       return seg;
     });
     this.segByPath = segByPath;
-    const recentPath = m.recent;
-    this.recent = recentPath == null
+    const recent = m.recent;
+    this.recent = recent == null
       ? Promise.resolve([])
-      : this.fetcher.json<{ docs: DocTuple[] }>(recentPath).then(r => r.docs.map(tuple => ({ tuple, tokens: tokenize(tuple[2]) })));
+      : this.fetcher.versioned<RecentSegment>(recent.path, recent.version).then(r => r.docs.map(tuple => ({ tuple, tokens: tokenize(tuple[2]) })));
     // don't let an unobserved failure here be an unhandled rejection; search() will see it
     this.recent.catch(() => {});
   }
@@ -148,9 +150,9 @@ export class SearchIndex {
   }
 
   async fieldValues(field: string): Promise<[string, string[]][]> {
-    const p = this.manifest.fields[field];
-    if (p == null) return [];
-    return (await this.fetcher.json<FieldValues>(p)).values;
+    const f = this.manifest.fields[field];
+    if (f == null) return [];
+    return (await this.fetcher.versioned<FieldValues>(f.path, f.version)).values;
   }
 
   parse(query: string): ParsedQuery {
@@ -217,8 +219,10 @@ export class SearchIndex {
       const e = (await this.dictBlock(seg, lo)).get(term);
       return e == null ? [] : [e];
     }
+    // every term with this prefix is less than term + U+FFFF (which no token contains)
+    const end = term + '\uffff';
     const blocks = [lo];
-    for (let i = lo + 1; i < dict.length && dict[i].startsWith(term); i++) blocks.push(i);
+    for (let i = lo + 1; i < dict.length && dict[i] < end; i++) blocks.push(i);
     const maps = await Promise.all(blocks.map(i => this.dictBlock(seg, i)));
     const out: DictEntry[] = [];
     for (const m of maps) {
@@ -305,6 +309,31 @@ export class SearchIndex {
         return listsFor([...fieldValues.get(f)!].map(v => fieldTerm(f.field, v)), false);
       }),
     ];
+    // adjacent pairs in phrases: in segments where both words are common, the pair's bigram postings
+    // are exact; elsewhere, fall back to the rarer word's (which the word's own clause requires anyway)
+    const pairs = new Set<string>();
+    for (const p of q.phrases) {
+      for (let j = 0; j + 1 < p.tokens.length; j++) {
+        if (p.prefixLast && j + 1 === p.tokens.length - 1) continue;
+        pairs.add(JSON.stringify([p.tokens[j], p.tokens[j + 1]]));
+      }
+    }
+    for (const pair of pairs) {
+      const [a, b] = JSON.parse(pair) as [string, string];
+      clausePromises.push((async () => {
+        const lists: List[] = [];
+        await Promise.all(segs.map(async seg => {
+          const [ea, eb, ebi] = await Promise.all([this.lookup(seg, a, false), this.lookup(seg, b, false), this.lookup(seg, bigramTerm(a, b), false)]);
+          if (ea.length === 0 || eb.length === 0) return;
+          if (ea[0].common && eb[0].common) {
+            if (ebi.length > 0) lists.push(this.makeList(seg, ebi[0], keyOf, newest));
+          } else {
+            lists.push(this.makeList(seg, ea[0].df <= eb[0].df ? ea[0] : eb[0], keyOf, newest));
+          }
+        }));
+        return { lists };
+      })());
+    }
 
     // date filters bound the ids in each segment, via its timestamp index
     const segBounds = new Map<Seg, [number, number] | null>();

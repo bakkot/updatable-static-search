@@ -68,9 +68,15 @@ export class Fetcher {
     return this.cached('b:' + path, async () => inflate(await this.raw(path)));
   }
 
-  // an immutable JSON file
-  json<T>(path: string): Promise<T> {
-    return this.cached('j:' + path, async () => JSON.parse(new TextDecoder().decode(await this.raw(path))) as T);
+  // a JSON file which changes in place, at the given version (which is in its "version" property)
+  versioned<T extends { version: string }>(path: string, version: string): Promise<T> {
+    const url = `${path}?v=${encodeURIComponent(version)}`;
+    return this.cached('j:' + url, async () => {
+      const body = JSON.parse(new TextDecoder().decode(await this.raw(url))) as T;
+      // the site was republished since we read the manifest
+      if (body.version !== version) throw new NotFoundError(url);
+      return body;
+    });
   }
 
   // a mutable JSON file, revalidated with the server

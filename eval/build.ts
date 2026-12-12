@@ -43,8 +43,8 @@ export function buildFts5(room: string, rows: Row[]): void {
 
 const CHUNK = 1024 * 1024;
 export function splitDb(file: string, outDir: string): void {
-  fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
+  for (const f of fs.readdirSync(outDir)) if (f.startsWith('db.sqlite3.')) fs.rmSync(path.join(outDir, f));
   const buf = fs.readFileSync(file);
   for (let i = 0; i * CHUNK < buf.length; i++) {
     fs.writeFileSync(path.join(outDir, 'db.sqlite3.' + String(i).padStart(3, '0')), buf.subarray(i * CHUNK, (i + 1) * CHUNK));

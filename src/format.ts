@@ -2,18 +2,25 @@
 //
 // Layout of a published index (all paths relative to its base URL):
 //
-//   manifest.json          the only file that changes in place: lists everything else
-//   recent/<hash>/docs.json the recent segment: newest documents (and new versions of edited ones),
+//   manifest.json          lists everything else
+//   recent.json            the recent segment: newest documents (and new versions of edited ones),
 //                          unindexed; the client indexes them in memory
-//   fields/<hash>/<name>.json  the values of a filterable field, with aliases, for resolving `author:…`
+//   fields/<name>.json     the values of a filterable field, with aliases, for resolving `author:…`
 //   seg/<hash>/            an immutable indexed segment:
 //     t<n>.bin             dictionary blocks (the manifest has each block's first term)
 //     p<n>.bin             posting packs: posting chunks of several terms, referenced from the dictionary
 //     d<bucket>.bin        document store: the segment's documents with id >> bucketBits == bucket (base 36)
 //     ts.bin               timestamp range of each document bucket, for date filters
 //
-// Every .bin file is compressed with deflate-raw. Every path except the manifest contains a hash of
-// its contents, so a published file never changes.
+// Besides words, segments index field values (fieldTerm) and bigrams of common words (bigramTerm):
+// each segment picks its most frequent words, flags them in the dictionary, and indexes every adjacent
+// pair of them, so that phrases of common words don't have to be found by checking document text.
+//
+// Every .bin file is compressed with deflate-raw. Segment paths contain a hash of their contents, so
+// a published segment file never changes. The manifest, recent segment and field files change in
+// place, so that git can delta-compress each version against the last (thin packs only find delta
+// bases at the same path); the manifest gives the recent segment's and field files' versions, which
+// the client puts in their URLs (for caching) and checks against the version inside them.
 
 import { ByteReader, ByteWriter } from './bytes.ts';
 
@@ -25,10 +32,19 @@ export interface Manifest {
   published: number;
   // documents are bucketed in the document store by id >> bucketBits
   bucketBits: number;
-  recent: string | null;
-  // field name -> path of its FieldValues file
-  fields: Record<string, string>;
+  recent: Versioned | null;
+  fields: Record<string, Versioned>;
   segments: SegmentInfo[];
+}
+
+export interface Versioned {
+  path: string;
+  version: string;
+}
+
+export interface RecentSegment {
+  version: string;
+  docs: DocTuple[];
 }
 
 export interface SegmentInfo {
@@ -36,7 +52,8 @@ export interface SegmentInfo {
   docs: number;
   minId: number;
   maxId: number;
-  // first term of each dictionary block
+  // a separator for each dictionary block: greater than every term in earlier blocks, and no greater
+  // than any term in it or later ones
   dict: string[];
   // ids whose version in this segment has been superseded (edited or deleted)
   dead: number[];
@@ -46,6 +63,7 @@ export interface SegmentInfo {
 export type DocTuple = [number, number, string, Record<string, string[]>, unknown];
 
 export interface FieldValues {
+  version: string;
   // [value, aliases]
   values: [string, string[]][];
 }
@@ -55,6 +73,11 @@ export function fieldTerm(field: string, value: string): string {
   return `\u0001${field}\u0001${value}`;
 }
 
+// Never collides with a token or a prefix search for one.
+export function bigramTerm(a: string, b: string): string {
+  return `\u0002${a} ${b}`;
+}
+
 export function bucketName(bucket: number): string {
   return `d${bucket.toString(36)}.bin`;
 }
@@ -62,7 +85,7 @@ export function bucketName(bucket: number): string {
 /*
 A dictionary block is a sequence of entries, sorted by term (in JS string order):
   shared prefix length with the previous term (UTF-16 code units), suffix (string)
-  df * 2 + inline
+  df * 4 + common * 2 + inline (common: this word's bigrams with other common words are indexed)
   inline: the postings, as in a posting chunk
   otherwise: number of chunks, then for each chunk (newest first):
     pack number, offset and length within the (decompressed) pack, count,
@@ -84,6 +107,7 @@ export interface ChunkRef {
 export interface DictEntry {
   term: string;
   df: number;
+  common: boolean;
   // ids newest first, if stored inline
   ids: number[] | null;
   chunks: ChunkRef[] | null;
@@ -115,7 +139,7 @@ export function encodeDictEntry(w: ByteWriter, prev: string, e: DictEntry): void
   if (p > 0 && p < e.term.length && isLowSurrogate(e.term.charCodeAt(p))) p--;
   w.varint(p);
   w.string(e.term.slice(p));
-  w.varint(e.df * 2 + (e.ids != null ? 1 : 0));
+  w.varint(e.df * 4 + (e.common ? 2 : 0) + (e.ids != null ? 1 : 0));
   if (e.ids != null) {
     encodePostings(w, e.ids);
   } else {
@@ -146,9 +170,10 @@ export function decodeDictBlock(buf: Uint8Array): DictEntry[] {
     const p = r.varint();
     const term = prev.slice(0, p) + r.string();
     const h = r.varint();
-    const df = Math.floor(h / 2);
+    const df = Math.floor(h / 4);
+    const common = (h & 2) !== 0;
     if (h % 2 === 1) {
-      out.push({ term, df, ids: decodePostings(r, df), chunks: null });
+      out.push({ term, df, common, ids: decodePostings(r, df), chunks: null });
     } else {
       const n = r.varint();
       const chunks: ChunkRef[] = [];
@@ -163,7 +188,7 @@ export function decodeDictBlock(buf: Uint8Array): DictEntry[] {
         chunks.push({ pack, offset, length, count, maxId, minId });
         prevMin = minId;
       }
-      out.push({ term, df, ids: null, chunks });
+      out.push({ term, df, common, ids: null, chunks });
     }
     prev = term;
   }

@@ -41,9 +41,9 @@ export interface Baseline {
   all: string[];
 }
 
-export function openBaseline(room: string, rows: Row[]): Baseline {
+export function openBaseline(room: string, rows: Row[], file = fts5DbPath(room)): Baseline {
   const byRowid = new Map(rows.map(r => [r.rowid, r]));
-  return { db: new DatabaseSync(fts5DbPath(room), { readOnly: true }), byRowid, all: rows.map(r => r.rowid) };
+  return { db: new DatabaseSync(file, { readOnly: true }), byRowid, all: rows.map(r => r.rowid) };
 }
 
 // all matching rowids, oldest first
@@ -76,16 +76,13 @@ export function idToRowid(statePath: string, rows: Row[]): Map<number, string> {
   return out;
 }
 
-async function main() {
-  const room = ROOMS[process.argv[2]] ?? process.argv[2];
-  const rows = readRows(room);
-  const base = openBaseline(room, rows);
-  const toRowid = idToRowid(oursStatePath(room), rows);
-  const index = await SearchIndex.open('mem:/', { fetch: fsFetch(path.join(roomDir(room), 'idx')) });
+// Compares every query; prints a table if `print`, and returns the number of differences.
+export async function compareAll(index: SearchIndex, base: Baseline, toRowid: Map<number, string>, queries: string[], print = true): Promise<number> {
   let failures = 0;
-  console.log(`| Query | FTS5 matches | ours | pages 1–2 newest | pages 1–2 oldest | all results |`);
-  console.log(`|---|---|---|---|---|---|`);
-  for (const query of QUERIES[room]) {
+  const log = print ? console.log : () => {};
+  log(`| Query | FTS5 matches | ours | pages 1–2 newest | pages 1–2 oldest | all results |`);
+  log(`|---|---|---|---|---|---|`);
+  for (const query of queries) {
     const expected = await baselineResults(base, index, query);
     const cells: string[] = [];
     let total = 0;
@@ -118,8 +115,18 @@ async function main() {
         }
       }
     }
-    console.log(`| \`${query}\` | ${expected.length} | ${total || ''} | ${cells.join(' | ')} |`);
+    log(`| \`${query}\` | ${expected.length} | ${total || ''} | ${cells.join(' | ')} |`);
   }
+  return failures;
+}
+
+async function main() {
+  const room = ROOMS[process.argv[2]] ?? process.argv[2];
+  const rows = readRows(room);
+  const base = openBaseline(room, rows);
+  const toRowid = idToRowid(oursStatePath(room), rows);
+  const index = await SearchIndex.open('mem:/', { fetch: fsFetch(path.join(roomDir(room), 'idx')) });
+  const failures = await compareAll(index, base, toRowid, QUERIES[room]);
   console.log(failures === 0 ? '\nall same' : `\n${failures} differences`);
 }
 

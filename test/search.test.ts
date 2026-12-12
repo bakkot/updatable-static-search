@@ -32,14 +32,14 @@ const QUERIES = [
   'the during:2020-03', 'author:carol during:2020', 'a of is the', 'temporal temporal', 'nonexistent', 'the nonexistent',
 ];
 
-test('search matches brute force through updates, flushes and merges', async () => {
+for (const commonWords of [0, 5, 1000]) test(`search matches brute force through updates, flushes and merges (commonWords ${commonWords})`, async () => {
   const dir = tmpDir('e2e');
   const out = path.join(dir, 'out');
   const indexer = new Indexer(path.join(dir, 'state.db'), out, {
     bucketBits: 3, dictBlockBytes: 64, inlineBytes: 4, chunkBytes: 16, packBytes: 48,
-    recentMaxDocs: 40, recentMaxBytes: 1e9, mergeFactor: 3,
+    recentMaxDocs: 40, recentMaxBytes: 1e9, mergeFactor: 3, commonWords, commonMinDf: 2,
   });
-  const r = rng(42);
+  const r = rng(42 + commonWords);
   const live = new Map<string, InputDoc>();
   let nextKey = 0;
   let ts = Date.UTC(2020, 0, 1);
@@ -168,5 +168,34 @@ test('edits and deletions of documents in old segments are not found by their ol
   assert.deepEqual(all, [0, 1, 2, 3, ...Array.from({ length: 15 }, (_, i) => i + 5)]);
   // unchanged upserts change nothing
   assert.deepEqual(indexer.upsert([{ key: 'k3', ts: 1003, text: 'newword common' }]), { added: 0, updated: 0, unchanged: 1 });
+  indexer.close();
+});
+
+test('a recent segment newer than the manifest makes the client reload the manifest', async () => {
+  const dir = tmpDir('version');
+  const out = path.join(dir, 'out');
+  const indexer = new Indexer(path.join(dir, 'state.db'), out);
+  indexer.upsert([{ key: 'a', ts: 1, text: 'first version' }]);
+  indexer.publish();
+  // hold the first request for recent.json until the index has been republished
+  let release!: () => void;
+  const gate = new Promise<void>(res => (release = res));
+  let held = false;
+  const inner = fsFetch(out);
+  const index = await SearchIndex.open('mem:/', {
+    fetch: async (url, init) => {
+      if (url.includes('recent.json') && !held) {
+        held = true;
+        await gate;
+      }
+      return inner(url, init);
+    },
+  });
+  indexer.upsert([{ key: 'a', ts: 1, text: 'second version' }]);
+  indexer.publish();
+  release();
+  const page = await index.search('version');
+  assert.equal(page.stats.manifestReloads, 1);
+  assert.deepEqual(page.results.map(r => r.text), ['second version']);
   indexer.close();
 });
