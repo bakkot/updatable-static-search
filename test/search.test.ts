@@ -36,7 +36,7 @@ for (const commonWords of [0, 5, 1000]) test(`search matches brute force through
   const dir = tmpDir('e2e');
   const out = path.join(dir, 'out');
   const indexer = new Indexer(path.join(dir, 'state.db'), out, {
-    bucketBits: 3, dictBlockBytes: 64, inlineBytes: 4, chunkBytes: 16, packBytes: 48,
+    bucketBits: 3, tsGroupBits: 4, dictBlockBytes: 64, inlineBytes: 4, chunkBytes: 16, packBytes: 48,
     recentMaxDocs: 40, recentMaxBytes: 1e9, mergeFactor: 3, commonWords, commonMinDf: 2,
   });
   const r = rng(42 + commonWords);

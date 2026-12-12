@@ -341,7 +341,7 @@ export class SearchIndex {
       const index = decodeTsIndex(await this.fetcher.bin(`${seg.info.path}/ts.bin`));
       const after = q.after ?? -Infinity;
       const before = q.before ?? Infinity;
-      const bits = this.manifest.bucketBits;
+      const bits = this.manifest.tsGroupBits;
       let min = Infinity;
       let max = -Infinity;
       for (const [b, minTs, maxTs] of index) {

@@ -10,7 +10,7 @@
 //     t<n>.bin             dictionary blocks (the manifest has each block's first term)
 //     p<n>.bin             posting packs: posting chunks of several terms, referenced from the dictionary
 //     d<bucket>.bin        document store: the segment's documents with id >> bucketBits == bucket (base 36)
-//     ts.bin               timestamp range of each document bucket, for date filters
+//     ts.bin               timestamp range of each group of 2^tsGroupBits ids, for date filters
 //
 // Besides words, segments index field values (fieldTerm) and bigrams of common words (bigramTerm):
 // each segment picks its most frequent words, flags them in the dictionary, and indexes every adjacent
@@ -32,6 +32,9 @@ export interface Manifest {
   published: number;
   // documents are bucketed in the document store by id >> bucketBits
   bucketBits: number;
+  // the timestamp index has a range per group of ids, id >> tsGroupBits: conservative bounds for date
+  // filters, which are checked exactly against documents
+  tsGroupBits: number;
   recent: Versioned | null;
   fields: Record<string, Versioned>;
   segments: SegmentInfo[];
@@ -195,7 +198,7 @@ export function decodeDictBlock(buf: Uint8Array): DictEntry[] {
   return out;
 }
 
-// ts.bin: for each bucket present (ascending): bucket gap, minTs (absolute for the first, else delta
+// ts.bin: for each group present (ascending): group gap, minTs (absolute for the first, else delta
 // from the previous bucket's minTs, zigzag), maxTs - minTs
 export function encodeTsIndex(entries: [number, number, number][]): Uint8Array {
   const w = new ByteWriter();

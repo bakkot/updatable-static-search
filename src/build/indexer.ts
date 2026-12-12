@@ -97,8 +97,8 @@ export class Indexer {
     const stored = this.getMeta('options');
     if (stored != null) {
       const s = JSON.parse(stored) as IndexerOptions;
-      if (options.bucketBits != null && options.bucketBits !== s.bucketBits) {
-        throw new Error('bucketBits cannot be changed for an existing index');
+      for (const k of ['bucketBits', 'tsGroupBits'] as const) {
+        if (options[k] != null && s[k] != null && options[k] !== s[k]) throw new Error(`${k} cannot be changed for an existing index`);
       }
       this.opts = { ...DEFAULT_OPTIONS, ...s, ...options };
     } else {
@@ -314,6 +314,7 @@ export class Indexer {
       format: FORMAT,
       published: Date.now(),
       bucketBits: this.opts.bucketBits,
+      tsGroupBits: this.opts.tsGroupBits,
       recent,
       fields,
       segments,

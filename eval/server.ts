@@ -56,7 +56,8 @@ export function startServer(root: string, certDir: string, port = 0): Promise<Se
     if (process.env.SERVER_DEBUG) console.error('[server]', headers[':method'], headers[':path'], headers['range'] ?? '');
     const url = new URL(String(headers[':path']), 'https://x');
     const rel = decodeURIComponent(url.pathname);
-    const file = path.join(root, path.normalize(rel).replace(/^(\.\.[/\\])+/, ''));
+    let file = path.join(root, path.normalize(rel).replace(/^(\.\.[/\\])+/, ''));
+    if (rel.endsWith('/')) file = path.join(file, 'index.html');
     const range = (headers['range'] as string | undefined) ?? null;
     const respond = (status: number, hdrs: Record<string, string | number>, body: Buffer) => {
       const finish = Math.max(arrive + latency, linkFree) + body.length / rate;

@@ -14,6 +14,8 @@ import {
 
 export interface SegmentOptions {
   bucketBits: number;
+  // the timestamp index has a range per 2^tsGroupBits ids
+  tsGroupBits: number;
   // target size of a dictionary block, before compression
   dictBlockBytes: number;
   // posting lists up to this many bytes are stored in the dictionary
@@ -30,12 +32,13 @@ export interface SegmentOptions {
 
 export const DEFAULT_SEGMENT_OPTIONS: SegmentOptions = {
   bucketBits: 6,
+  tsGroupBits: 10,
   dictBlockBytes: 8 * 1024,
   inlineBytes: 48,
   chunkBytes: 8 * 1024,
   packBytes: 16 * 1024,
   commonWords: 1000,
-  commonMinDf: 4,
+  commonMinDf: 100,
 };
 
 export function compress(buf: Uint8Array | string): Buffer {
@@ -51,27 +54,22 @@ export function writeSegment(root: string, docs: DocTuple[], opts: SegmentOption
   if (docs.length === 0) throw new Error('empty segment');
   const files = new Map<string, Buffer>();
 
-  // the document store, and timestamps per bucket
+  // the document store, and timestamp ranges per group
   const buckets = new Map<number, DocTuple[]>();
+  const groups = new Map<number, [number, number]>();
   for (let i = 0; i < docs.length; i++) {
     if (i > 0 && docs[i][0] <= docs[i - 1][0]) throw new Error('segment documents must be sorted by id');
     const b = docs[i][0] >> opts.bucketBits;
     let list = buckets.get(b);
     if (list == null) buckets.set(b, (list = []));
     list.push(docs[i]);
+    const g = Math.floor(docs[i][0] / 2 ** opts.tsGroupBits);
+    const range = groups.get(g);
+    if (range == null) groups.set(g, [docs[i][1], docs[i][1]]);
+    else groups.set(g, [Math.min(range[0], docs[i][1]), Math.max(range[1], docs[i][1])]);
   }
-  const tsIndex: [number, number, number][] = [];
-  for (const [b, list] of buckets) {
-    files.set(bucketName(b), compress(JSON.stringify(list)));
-    let min = Infinity;
-    let max = -Infinity;
-    for (const d of list) {
-      min = Math.min(min, d[1]);
-      max = Math.max(max, d[1]);
-    }
-    tsIndex.push([b, min, max]);
-  }
-  files.set('ts.bin', compress(encodeTsIndex(tsIndex)));
+  for (const [b, list] of buckets) files.set(bucketName(b), compress(JSON.stringify(list)));
+  files.set('ts.bin', compress(encodeTsIndex([...groups].map(([g, [min, max]]) => [g, min, max]))));
 
   // postings, ascending
   const postings = new Map<string, number[]>();

@@ -7,8 +7,9 @@ the blocks it needs, mostly in parallel.
 
 Built for [matrix-archive-bot](https://github.com/bakkot/matrix-archive-bot)'s chat archives, and
 evaluated against its current FTS5 + sql.js-httpvfs setup on the same data. In brief: typical queries
-take 3 round trips with the manifest cached (vs 9–70 sequential ones), the index is about a fifth
-the size, a typical update pushes under 1 KB, and results are identical. See
+take 3 round trips with the manifest cached (0.15–0.3 s at 40 ms latency, vs 15–60 sequential
+requests and 0.7–2.7 s), the index is 22% of the size, a typical update pushes under 1 KB (vs
+~17 KB), and results are identical. See
 [EVALUATION.md](EVALUATION.md) for the numbers.
 
 No runtime dependencies. Requires Node 23.6+ to build (it uses `node:sqlite` and runs TypeScript
@@ -124,7 +125,8 @@ only be found by checking every message containing both words against the docume
 measured at 600 requests and 3.6 MB for one page. With it, the client adds a clause per adjacent pair
 of a phrase: the bigram's postings in segments where both words are flagged common, and the rarer
 word's elsewhere (where the pair is rare enough to check against the text). Bigrams add about 25%
-to the index.
+to the index. (A word is common in a segment if it's among its 1000 most frequent and in at least 100
+documents.)
 
 **Document store.** Per segment, documents (text, fields, payload, timestamp) bucketed by
 `id >> 6`, so the client finds a document's block from its id alone.
@@ -197,5 +199,5 @@ node eval/compare.ts tc39                         # results vs FTS5
 node eval/cost.ts tc39                            # costs in Node over a simulated network
 node eval/bench.ts tc39                           # costs in headless Chrome, both engines
 node eval/replay.ts                               # update replay with git push sizes
-node eval/server.ts                               # then https://localhost:8443/demo/ (after bench builds it)
+node eval/bench/build.ts && node eval/server.ts  # then https://localhost:8443/demo/
 ```
