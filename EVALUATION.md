@@ -304,8 +304,9 @@ An outside review (`review.md`) raised these; all were addressed except the firs
 
 - **Ordering.** Results are in id order, and ids follow arrival across batches, so a late arrival or
   an edit that changes a timestamp puts a message out of timestamp order. This is accepted: chat
-  archives arrive in order, and edits keep their timestamp. It's documented, and a test checks that
-  pagination still returns every match exactly once in both orders.
+  archives arrive in order, and edits keep their timestamp. The client sorts each page by timestamp,
+  so such a message is out of order only across a page boundary. It's documented, and a test checks
+  each page's order and that pagination returns every match exactly once in both orders.
 - **Field names.** The query parser accepted only letters in field names while the indexer allowed
   digits and `_`, so `user_id:bob` was searched as text. Both now use one grammar, and
   `after`/`before`/`during` are reserved.

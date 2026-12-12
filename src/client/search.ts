@@ -60,7 +60,8 @@ export interface SearchStats {
 export interface SearchPage {
   results: Result[];
   // pass as `cursor` to get the next page; null if there are no more results. (A full page always has
-  // a cursor, so the next page may be empty.)
+  // a cursor, so the next page may be empty.) It's the id of the page's last result in id order, which
+  // is not necessarily its last result: results are sorted by timestamp within a page.
   cursor: number | null;
   stats: SearchStats;
 }
@@ -560,7 +561,12 @@ export class SearchIndex {
       opts.signal?.throwIfAborted();
     }
 
+    // the cursor is a position in id order...
     const cursor = results.length >= limit ? results[results.length - 1].id : null;
+    // ... but within a page, sort by timestamp, in case a late arrival or an edited timestamp put a
+    // document out of timestamp order (ids follow arrival); across pages, order is by id
+    const dir = newest ? -1 : 1;
+    results.sort((a, b) => dir * (a.ts - b.ts || a.id - b.id));
     return { results, cursor, stats };
   }
 }

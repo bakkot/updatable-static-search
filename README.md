@@ -52,8 +52,9 @@ obsolete text. (Git history and caches keep old copies regardless.)
 Documents are numbered in (timestamp, arrival) order: within a batch, by timestamp; each new
 document gets the next id, and ids are never reused. Results are ordered by id. So a document which
 arrives later than newer ones is placed after them, and an edit which changes a timestamp keeps the
-document's place; date filters still use the real timestamps. This suits sources which arrive in
-roughly chronological order, like a chat log; pagination returns every match exactly once either way.
+document's place; date filters still use the real timestamps. The client sorts each page by
+timestamp, so this only shows across page boundaries. This suits sources which arrive in roughly
+chronological order, like a chat log; pagination returns every match exactly once either way.
 
 Field names are lowercase letters, digits and `_`, starting with a letter (`after`, `before` and
 `during` are reserved). A field's published values and aliases are those of live documents: an alias

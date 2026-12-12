@@ -254,11 +254,11 @@ test('field values and aliases follow the live documents', async () => {
   indexer.close();
 });
 
-// Results are in id order. Ids follow timestamps within a batch, but a document added in a later
-// batch with an older timestamp, or an edit that changes a timestamp, is out of timestamp order. This
-// is accepted (sources are expected to arrive in roughly chronological order); what matters is that
-// pagination still returns every match exactly once.
-test('late arrivals and timestamp-changing edits are found, in id order', async () => {
+// Pages are in id order. Ids follow timestamps within a batch, but a document added in a later batch
+// with an older timestamp, or an edit that changes a timestamp, is out of timestamp order. The client
+// sorts each page by timestamp, but not across pages. This is accepted (sources are expected to arrive
+// in roughly chronological order); what matters is that pagination returns every match exactly once.
+test('late arrivals and timestamp-changing edits are found, pages in id order, sorted by timestamp within a page', async () => {
   const dir = tmpDir('late');
   const out = path.join(dir, 'out');
   const indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 4, mergeFactor: 2 });
@@ -271,16 +271,23 @@ test('late arrivals and timestamp-changing edits are found, in id order', async 
   indexer.upsert([{ key: '0/0', ts: 10_000, text: 'word moved' }]);
   indexer.publish();
   const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+  // id 3b + i was document i of batch b
+  const tsOf = (id: number) => (id === 0 ? 10_000 : Math.floor(id / 3) % 2 === 0 ? 100 * Math.floor(id / 3) + (id % 3) : 5);
   for (const order of ['newest', 'oldest'] as const) {
-    const got: number[] = [];
+    const dir = order === 'newest' ? -1 : 1;
+    const ids = Array.from({ length: 18 }, (_, i) => i);
+    if (order === 'newest') ids.reverse();
+    const pages: number[][] = [];
     let cursor: number | null = null;
     do {
-      const p = await index.search('word', { order, limit: 4, cursor });
-      got.push(...p.results.map(r => r.id));
+      const p: SearchPage = await index.search('word', { order, limit: 4, cursor });
+      for (const r of p.results) assert.equal(r.ts, tsOf(r.id));
+      pages.push(p.results.map(r => r.id));
       cursor = p.cursor;
     } while (cursor != null);
-    const want = Array.from({ length: 18 }, (_, i) => i);
-    assert.deepEqual(got, order === 'oldest' ? want : want.reverse());
+    const want: number[][] = [];
+    for (let i = 0; i < ids.length; i += 4) want.push(ids.slice(i, i + 4).sort((a, b) => dir * (tsOf(a) - tsOf(b) || a - b)));
+    assert.deepEqual(pages, want, order);
   }
   assert.deepEqual((await index.search('word after:1970-01-01 before:1970-01-01')).results, []);
   assert.deepEqual((await index.search('moved')).results.map(r => r.ts), [10_000]);
