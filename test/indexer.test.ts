@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { Indexer, parseOptionAssignments, validateIndexerOptions } from '../src/build/indexer.ts';
-import { tmpDir } from './helpers.ts';
+import { SearchIndex } from '../src/client/search.ts';
+import { fsFetch, tmpDir } from './helpers.ts';
 
 test('invalid indexer options are rejected at once, saving nothing', () => {
   const dir = tmpDir('opts');
@@ -69,4 +70,30 @@ test('publishing refuses an output directory that lost segments the state databa
   // nothing was published
   assert.equal(fs.readFileSync(path.join(out, 'manifest.json'), 'utf8'), manifest);
   ix.close();
+});
+
+test('an option given as undefined keeps the saved value', async () => {
+  const dir = tmpDir('undef');
+  const state = path.join(dir, 'state.db');
+  const out = path.join(dir, 'out');
+  let ix = new Indexer(state, out, { bucketBits: 2, recentMaxDocs: 2 });
+  ix.upsert([{ key: 'a', ts: 1, text: 'one' }, { key: 'b', ts: 2, text: 'two' }]);
+  ix.publish();
+  ix.close();
+  ix = new Indexer(state, out, { bucketBits: undefined, tsGroupBits: undefined, recentMaxDocs: undefined, mergeFactor: undefined });
+  assert.equal(ix.opts.bucketBits, 2);
+  assert.equal(ix.opts.recentMaxDocs, 2);
+  assert.equal(ix.opts.mergeFactor, 4);
+  ix.upsert([{ key: 'c', ts: 3, text: 'three' }, { key: 'd', ts: 4, text: 'four' }]);
+  assert.equal(ix.publish().manifest.bucketBits, 2);
+  ix.close();
+  const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+  assert.deepEqual((await index.search('one')).results.map(r => r.text), ['one']);
+  assert.deepEqual((await index.search('three')).results.map(r => r.text), ['three']);
+  // and on a new index, undefined means the default
+  const fresh = new Indexer(path.join(dir, 'fresh.db'), path.join(dir, 'fresh'), { bucketBits: undefined });
+  assert.equal(fresh.opts.bucketBits, 6);
+  fresh.close();
+  // the merged options must all have values
+  assert.throws(() => validateIndexerOptions({ bucketBits: 6 }, true), /has no value/);
 });

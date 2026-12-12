@@ -21,7 +21,7 @@ import crypto from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 
 import { writeSegment, sha } from './segment.ts';
-import { DEFAULT_OPTIONS, validateIndexerOptions, type IndexerOptions } from './options.ts';
+import { DEFAULT_OPTIONS, definedOptions, validateIndexerOptions, type IndexerOptions } from './options.ts';
 import { FIELD_NAME_RE, RESERVED_FIELD_NAMES } from '../query.ts';
 import { FORMAT, type DocTuple, type Manifest, type SegmentInfo, type Versioned } from '../format.ts';
 
@@ -119,11 +119,13 @@ export class Indexer {
 
   /**
    * Opens (or creates) the state database at `statePath`, publishing to `outDir`. Options are saved
-   * in the database; ones given here override saved ones, except `bucketBits` and `tsGroupBits`,
-   * which can't change. Throws a RangeError, saving nothing, if an option is unknown or out of range.
+   * in the database; ones given here override saved ones (an option given as undefined doesn't),
+   * except `bucketBits` and `tsGroupBits`, which can't change. Throws a RangeError, saving nothing, if an option is unknown or out of range.
    */
-  constructor(statePath: string, outDir: string, options: Partial<IndexerOptions> = {}) {
-    validateIndexerOptions(options);
+  constructor(statePath: string, outDir: string, given: Partial<IndexerOptions> = {}) {
+    validateIndexerOptions(given);
+    // (an option given as undefined must not override the saved value)
+    const options = definedOptions(given);
     this.out = outDir;
     fs.mkdirSync(path.dirname(path.resolve(statePath)), { recursive: true });
     this.db = new DatabaseSync(statePath);
@@ -163,7 +165,7 @@ export class Indexer {
       } else {
         opts = { ...DEFAULT_OPTIONS, ...options };
       }
-      validateIndexerOptions(opts);
+      validateIndexerOptions(opts, true);
       this.opts = opts;
       this.setMeta('options', JSON.stringify(this.opts));
       this.stmts = prepareStatements(this.db);

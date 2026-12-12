@@ -40,8 +40,15 @@ const RULES: Record<keyof IndexerOptions, [number, number, boolean]> = {
 
 export const OPTION_NAMES = Object.keys(RULES) as (keyof IndexerOptions)[];
 
-/** Throws a RangeError naming the first unknown or out-of-range option. */
-export function validateIndexerOptions(opts: object): asserts opts is Partial<IndexerOptions> {
+/**
+ * Throws a RangeError naming the first unknown or out-of-range option. An option given as undefined
+ * is ignored (it means the default or saved value), unless `complete`, when every option must have
+ * a value.
+ */
+export function validateIndexerOptions(opts: object, complete = false): asserts opts is Partial<IndexerOptions> {
+  if (complete) {
+    for (const k of OPTION_NAMES) if ((opts as Record<string, unknown>)[k] === undefined) throw new RangeError(`option ${k} has no value`);
+  }
   for (const [k, v] of Object.entries(opts)) {
     if (!Object.hasOwn(RULES, k)) throw new RangeError(`unknown option ${k}`);
     if (v === undefined) continue;
@@ -50,6 +57,11 @@ export function validateIndexerOptions(opts: object): asserts opts is Partial<In
       throw new RangeError(`option ${k} must be ${integer ? 'an integer' : 'a number'} from ${min} to ${max}, not ${JSON.stringify(v)}`);
     }
   }
+}
+
+/** The options which have values: an option given as undefined means the default or saved value. */
+export function definedOptions(opts: Partial<IndexerOptions>): Partial<IndexerOptions> {
+  return Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined));
 }
 
 /** Parses `name=value` assignments (as given on a command line) into validated options. */
