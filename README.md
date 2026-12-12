@@ -76,6 +76,21 @@ Pagination is by cursor (the last result's id), so documents added between pages
 If the index is republished while a client is using it and a file it needs has gone, the client
 reloads the manifest and resumes from its cursor.
 
+### In matrix-archive-bot
+
+`eval/` shows the mapping (`eval/common.ts`'s `toDoc`, `eval/replay.ts` for incremental updates). To
+replace `render-sql.js`:
+
+- For each day whose search signature changed (as now), compute each event's row with `rowFor`, and
+  upsert `{ key: event.id ?? `${day}/${dayIdx}`, ts, text: content.body, fields: { author: { value:
+  senderId, aliases: [shortName, senderName] } }, payload: { n: senderName, i: idx, t: thread,
+  r: thread_role } }`; delete the keys of events whose row is now null (hidden, deleted). Unchanged
+  documents are skipped, so re-upserting a whole day is cheap. Then `publish()` once per room.
+- Keep the state database (`state/`) alongside the existing state; deleting it rebuilds everything.
+- On the search page, `SearchIndex.open('../_indexes/ROOM/')` replaces the sql.js-httpvfs worker; the
+  results carry the payload for building links as `renderEvent` does now.
+- Bare words no longer match sender names (FTS5 searched both columns); use `author:`.
+
 ## Design
 
 ### Published layout
