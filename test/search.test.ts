@@ -184,7 +184,7 @@ test('edits and deletions of documents in old segments are not found by their ol
   const all = (await index.search('common', { order: 'oldest' })).results.map(r => r.id);
   assert.deepEqual(all, [0, 1, 2, 3, ...Array.from({ length: 15 }, (_, i) => i + 5)]);
   // unchanged upserts change nothing
-  assert.deepEqual(indexer.upsert([{ key: 'k3', ts: 1003, text: 'newword common' }]), { added: 0, updated: 0, unchanged: 1 });
+  assert.deepEqual(indexer.upsert([{ key: 'k3', ts: 1003, text: 'newword common' }]), { keys: ['k3'], added: 0, updated: 0, unchanged: 1 });
   indexer.close();
 });
 

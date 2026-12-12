@@ -41,15 +41,22 @@ test('option assignments from a command line', () => {
   assert.throws(() => parseOptionAssignments(['mergeFactor=1']), /mergeFactor/);
 });
 
-test('documents without keys are always added; with keys, replaced', () => {
+test('documents without keys get random ones; with keys, are replaced', () => {
   const dir = tmpDir('keys');
-  const ix = new Indexer(path.join(dir, 'state.db'), path.join(dir, 'out'));
-  assert.deepEqual(ix.upsert([{ ts: 1, text: 'x' }]), { added: 1, updated: 0, unchanged: 0 });
-  assert.deepEqual(ix.upsert([{ ts: 1, text: 'x' }]), { added: 1, updated: 0, unchanged: 0 });
-  assert.deepEqual(ix.upsert([{ key: 'k', ts: 1, text: 'x' }]), { added: 1, updated: 0, unchanged: 0 });
-  assert.deepEqual(ix.upsert([{ key: 'k', ts: 1, text: 'x' }]), { added: 0, updated: 0, unchanged: 1 });
-  assert.deepEqual(ix.upsert([{ key: 'k', ts: 1, text: 'y' }]), { added: 0, updated: 1, unchanged: 0 });
-  ix.close();
+  using ix = new Indexer(path.join(dir, 'state.db'), path.join(dir, 'out'));
+  const a = ix.upsert([{ ts: 1, text: 'x' }, { key: 'k', ts: 0, text: 'x' }]);
+  assert.deepEqual({ ...a, keys: undefined }, { keys: undefined, added: 2, updated: 0, unchanged: 0 });
+  // keys come back in the order given (not timestamp order)
+  assert.equal(a.keys[1], 'k');
+  assert.match(a.keys[0], /^[0-9a-f-]{36}$/);
+  const b = ix.upsert([{ ts: 1, text: 'x' }]);
+  assert.equal(b.added, 1);
+  assert.notEqual(b.keys[0], a.keys[0]);
+  assert.deepEqual(ix.upsert([{ key: 'k', ts: 0, text: 'x' }]), { keys: ['k'], added: 0, updated: 0, unchanged: 1 });
+  assert.deepEqual(ix.upsert([{ key: 'k', ts: 0, text: 'y' }]), { keys: ['k'], added: 0, updated: 1, unchanged: 0 });
+  // a made-up key works like any other
+  assert.deepEqual(ix.upsert([{ key: a.keys[0], ts: 1, text: 'x' }]).unchanged, 1);
+  assert.equal(ix.delete([a.keys[0], b.keys[0]]), 2);
 });
 
 // every file in a directory, with its contents
@@ -141,7 +148,7 @@ test('an indexer is disposable, and closing twice is harmless', () => {
   outer.close();
   // the database can be opened again
   using again = new Indexer(path.join(dir, 'state.db'), path.join(dir, 'out'));
-  assert.deepEqual(again.upsert([{ key: 'a', ts: 1, text: 'one' }]), { added: 0, updated: 0, unchanged: 1 });
+  assert.equal(again.upsert([{ key: 'a', ts: 1, text: 'one' }]).unchanged, 1);
 });
 
 test('a publish with nothing to do does nothing, unless the output is damaged or the options changed', () => {

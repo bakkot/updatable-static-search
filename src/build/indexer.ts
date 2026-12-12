@@ -31,10 +31,11 @@ export type FacetInput = string | { value: string; aliases?: string[] };
 
 export interface InputDoc {
   /**
-   * The document's identity in the source, used to edit or delete it later. Upserting a document
-   * with an existing key replaces that document (or does nothing if it's unchanged). A document
-   * without a key is always added as a new one, so a source which may replay documents (e.g.
-   * re-reading a day's log) needs stable keys, synthetic if need be.
+   * The document's identity, unique within the index, used to edit or delete it later. Upserting a
+   * document with an existing key replaces that document (or does nothing if it's unchanged). If
+   * omitted, a random key is made up (and returned by `upsert`), so the document is always added as
+   * a new one: a source which may add the same document again (e.g. re-reading a day's log) should
+   * give keys of its own.
    */
   key?: string;
   /** Milliseconds since the epoch. */
@@ -49,6 +50,15 @@ export interface InputDoc {
   facets?: Record<string, FacetInput | FacetInput[]>;
   /** Anything JSON-serializable, returned with results. */
   payload?: unknown;
+}
+
+export interface UpsertResult {
+  /** The key of each document, in the order given (made up for those without one). */
+  keys: string[];
+  /** How many documents were new, how many replaced a different version, and how many were unchanged. */
+  added: number;
+  updated: number;
+  unchanged: number;
 }
 
 export interface PublishOptions {
@@ -156,7 +166,7 @@ export class Indexer {
         -- hash: identifies the version
         -- aliases: JSON [facet, value, alias][] (a value is its own alias), or null
         create table if not exists docs (
-          id integer primary key, key text unique, ts integer not null, hash text, doc text, seg text, aliases text
+          id integer primary key, key text not null unique, ts integer not null, hash text, doc text, seg text, aliases text
         );
         create index if not exists docs_seg on docs(seg);
         -- older versions of documents, kept while a segment holds them, so that the segment can be
@@ -269,16 +279,18 @@ export class Indexer {
 
   /**
    * Adds or replaces documents. A document whose key exists replaces that document, keeping its id;
-   * if it is unchanged, nothing happens. Documents without keys are always added. Changes take
-   * effect in the published index at the next `publish()`.
+   * if it is unchanged, nothing happens. Documents without keys are given random ones, so they're
+   * always added. Changes take effect in the published index at the next `publish()`.
    */
-  upsert(docs: InputDoc[]): { added: number; updated: number; unchanged: number } {
+  upsert(docs: InputDoc[]): UpsertResult {
+    const keys = docs.map(d => d.key ?? crypto.randomUUID());
     const counts = { added: 0, updated: 0, unchanged: 0 };
     // stable sort, so ties keep arrival order
-    const sorted = docs.map((d, i) => [d, i] as const).sort((a, b) => a[0].ts - b[0].ts || a[1] - b[1]).map(p => p[0]);
+    const sorted = docs.map((d, i) => [d, i] as const).sort((a, b) => a[0].ts - b[0].ts || a[1] - b[1]);
     this.transaction(() => {
       let nextId = Number(this.getMeta('nextId') ?? 0);
-      for (const d of sorted) {
+      for (const [d, i] of sorted) {
+        const key = keys[i];
         const facets: Record<string, string[]> = {};
         const aliasSet = new Set<string>();
         for (const [name, input] of Object.entries(d.facets ?? {})) {
@@ -294,9 +306,9 @@ export class Indexer {
         const json = JSON.stringify([d.text, facets, d.payload ?? null]);
         const aliases = `[${[...aliasSet].sort().join(',')}]`;
         const hash = sha(d.ts + '\0' + json + '\0' + aliases).slice(0, 16);
-        const existing = d.key == null ? undefined : this.byKey(d.key);
+        const existing = this.byKey(key);
         if (existing == null) {
-          this.stmts.insert.run(nextId++, d.key ?? null, d.ts, hash, json, aliases);
+          this.stmts.insert.run(nextId++, key, d.ts, hash, json, aliases);
           this.countAliases(aliases, 1);
           counts.added++;
         } else if (existing.hash === hash) {
@@ -313,7 +325,7 @@ export class Indexer {
       this.setMeta('nextId', String(nextId));
       if (counts.added + counts.updated > 0) this.noteChange();
     });
-    return counts;
+    return { keys, ...counts };
   }
 
   /** Deletes documents by key, at the next `publish()`. Returns how many existed. */
