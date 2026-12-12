@@ -29,8 +29,6 @@ export const FORMAT = 2;
 
 export interface Manifest {
   format: number;
-  // when this version was published (ms since the epoch)
-  published: number;
   // documents are bucketed in the document store by id >> bucketBits
   bucketBits: number;
   // the timestamp index has a range per group of ids, id >> tsGroupBits: conservative bounds for date

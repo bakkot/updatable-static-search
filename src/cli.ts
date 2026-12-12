@@ -16,7 +16,7 @@ import { parseArgs } from 'node:util';
 import { Indexer, DEFAULT_OPTIONS, parseOptionAssignments, type IndexerOptions, type InputDoc } from './build/indexer.ts';
 
 const USAGE = `usage: static-search --state <state.db> --out <dir> [--purge] [--option name=value ...] [file.jsonl ...]
-  --state   the build state database (keep it, and the output directory, between runs)
+  --state   the state database (keep it between runs; the output directory is made from it)
   --out     the published index's directory
   --purge   rewrite every segment holding deleted documents or old versions of edited ones
   --option  an indexer option; options (and defaults): ${Object.entries(DEFAULT_OPTIONS).map(([k, v]) => `${k}=${v}`).join(' ')}

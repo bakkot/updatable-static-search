@@ -20,7 +20,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 
-import { writeSegment, sha } from './segment.ts';
+import { writeSegment, segmentOptions, sha, type SegmentOptions } from './segment.ts';
 import { DEFAULT_OPTIONS, definedOptions, validateIndexerOptions, type IndexerOptions } from './options.ts';
 import { FACET_NAME_RE, RESERVED_FACET_NAMES } from '../query.ts';
 import { FORMAT, type DocTuple, type Manifest, type SegmentInfo, type Versioned } from '../format.ts';
@@ -78,19 +78,29 @@ interface SegRow {
   min_id: number;
   max_id: number;
   dict: string;
+  opts: string;
 }
 
 interface KeyRow {
   id: number;
+  ts: number;
   hash: string | null;
   doc: string | null;
+  seg: string | null;
   aliases: string | null;
+}
+
+// a version of a document, with its hash
+interface Version {
+  doc: DocTuple;
+  hash: string;
 }
 
 function prepareStatements(db: DatabaseSync) {
   const s = (sql: string): StatementSync => db.prepare(sql);
   return {
-    byKey: s('select id, hash, doc, aliases from docs where key = ?'),
+    byKey: s('select id, ts, hash, doc, seg, aliases from docs where key = ?'),
+    saveVersion: s('insert or ignore into versions (id, hash, ts, doc) values (?, ?, ?, ?)'),
     insert: s('insert into docs (id, key, ts, hash, doc, seg, aliases) values (?, ?, ?, ?, ?, null, ?)'),
     update: s('update docs set ts = ?, hash = ?, doc = ?, seg = null, aliases = ? where id = ?'),
     remove: s('update docs set hash = null, doc = null, seg = null, aliases = null where id = ?'),
@@ -105,11 +115,11 @@ function prepareStatements(db: DatabaseSync) {
 /**
  * Builds and incrementally updates a published index.
  *
- * The state database and the output directory belong together: keep both between runs. The output
- * directory must be the index's own (publishing removes unreferenced entries in its `seg/` and
- * `facets/`), and the state database must not be inside it. Losing the output directory means
- * restoring it (or deleting the state database too); losing the state database means rebuilding
- * from every source document.
+ * The output directory is a function of the state database (and this library's version): `publish`
+ * writes whatever is missing or different, so a deleted output directory is recreated exactly. The
+ * output directory must be the index's own (publishing removes unreferenced entries in its `seg/`
+ * and `facets/`), and the state database must not be inside it. Losing the state database means
+ * rebuilding from every source document.
  *
  * An Indexer is disposable: `using indexer = new Indexer(...)` closes it at the end of the block.
  * (Or call `close()`.)
@@ -137,24 +147,31 @@ export class Indexer {
         pragma journal_mode = wal;
         pragma synchronous = normal;
         create table if not exists meta (k text primary key, v text) without rowid;
-        -- seg: the segment holding the live version, or null for the recent segment
+        -- the live version of each document
+        -- seg: the segment holding it, or null for the recent segment
         -- doc: JSON [text, facets, payload], or null if deleted
-        -- aliases: JSON [facet, value, alias][] of the live version (a value is its own alias), or null
+        -- hash: identifies the version
+        -- aliases: JSON [facet, value, alias][] (a value is its own alias), or null
         create table if not exists docs (
           id integer primary key, key text unique, ts integer not null, hash text, doc text, seg text, aliases text
         );
         create index if not exists docs_seg on docs(seg);
+        -- older versions of documents, kept while a segment holds them, so that the segment can be
+        -- written again
+        create table if not exists versions (id integer, hash text, ts integer not null, doc text not null, primary key (id, hash)) without rowid;
+        -- opts: the segment options it was written with
         create table if not exists segs (
-          path text primary key, docs integer, min_id integer, max_id integer, dict text
+          path text primary key, docs integer, min_id integer, max_id integer, dict text, opts text not null
         );
-        -- every id with a version in each segment, live or not
-        create table if not exists members (seg text, id integer, primary key (seg, id)) without rowid;
+        -- the version of each document in each segment, live or not
+        create table if not exists members (seg text, id integer, hash text not null, primary key (seg, id)) without rowid;
         -- n: how many live documents give the alias
         create table if not exists aliases (facet text, value text, alias text, n integer not null, primary key (facet, value, alias)) without rowid;
       `);
       const docCols = (this.db.prepare('pragma table_info(docs)').all() as { name: string }[]).map(c => c.name);
       const aliasCols = (this.db.prepare('pragma table_info(aliases)').all() as { name: string }[]).map(c => c.name);
-      if (!docCols.includes('aliases') || !aliasCols.includes('facet')) {
+      const memberCols = (this.db.prepare('pragma table_info(members)').all() as { name: string }[]).map(c => c.name);
+      if (!docCols.includes('aliases') || !aliasCols.includes('facet') || !memberCols.includes('hash')) {
         throw new Error(`${statePath} was made by an older version of this library; rebuild it from the source documents`);
       }
       const stored = this.getMeta('options');
@@ -215,22 +232,22 @@ export class Indexer {
     return this.stmts.byKey.get(key) as KeyRow | undefined;
   }
 
-  // Adds (+1) or removes (-1) a document's aliases; returns whether the set of aliases changed.
-  private countAliases(json: string | null, delta: 1 | -1): boolean {
-    if (json == null) return false;
-    let changed = false;
+  // Before a document's live version is replaced or deleted: if a segment holds it, keep it.
+  private saveVersion(row: KeyRow): void {
+    if (row.seg != null && row.doc != null) this.stmts.saveVersion.run(row.id, row.hash, row.ts, row.doc);
+  }
+
+  // Adds (+1) or removes (-1) a document's aliases.
+  private countAliases(json: string | null, delta: 1 | -1): void {
+    if (json == null) return;
     for (const [f, v, a] of JSON.parse(json) as [string, string, string][]) {
       if (delta > 0) {
-        if (Number((this.stmts.aliasInc.get(f, v, a) as { n: number }).n) === 1) changed = true;
+        this.stmts.aliasInc.get(f, v, a);
       } else {
         const row = this.stmts.aliasDec.get(f, v, a) as { n: number } | undefined;
-        if (row != null && Number(row.n) <= 0) {
-          this.stmts.aliasDel.run(f, v, a);
-          changed = true;
-        }
+        if (row != null && Number(row.n) <= 0) this.stmts.aliasDel.run(f, v, a);
       }
     }
-    return changed;
   }
 
   /**
@@ -244,7 +261,6 @@ export class Indexer {
     const sorted = docs.map((d, i) => [d, i] as const).sort((a, b) => a[0].ts - b[0].ts || a[1] - b[1]).map(p => p[0]);
     this.transaction(() => {
       let nextId = Number(this.getMeta('nextId') ?? 0);
-      let aliasesChanged = false;
       for (const d of sorted) {
         const facets: Record<string, string[]> = {};
         const aliasSet = new Set<string>();
@@ -264,20 +280,20 @@ export class Indexer {
         const existing = d.key == null ? undefined : this.byKey(d.key);
         if (existing == null) {
           this.stmts.insert.run(nextId++, d.key ?? null, d.ts, hash, json, aliases);
-          if (this.countAliases(aliases, 1)) aliasesChanged = true;
+          this.countAliases(aliases, 1);
           counts.added++;
         } else if (existing.hash === hash) {
           counts.unchanged++;
         } else {
           // count the new aliases first, so that ones in both versions don't come and go
-          if (this.countAliases(aliases, 1)) aliasesChanged = true;
-          if (this.countAliases(existing.aliases, -1)) aliasesChanged = true;
+          this.countAliases(aliases, 1);
+          this.countAliases(existing.aliases, -1);
+          this.saveVersion(existing);
           this.stmts.update.run(d.ts, hash, json, aliases, existing.id);
           counts.updated++;
         }
       }
       this.setMeta('nextId', String(nextId));
-      if (aliasesChanged) this.setMeta('facetsDirty', '1');
     });
     return counts;
   }
@@ -286,40 +302,54 @@ export class Indexer {
   delete(keys: string[]): number {
     let n = 0;
     this.transaction(() => {
-      let aliasesChanged = false;
       for (const k of keys) {
         const row = this.byKey(k);
         if (row != null && row.doc != null) {
-          if (this.countAliases(row.aliases, -1)) aliasesChanged = true;
+          this.countAliases(row.aliases, -1);
+          this.saveVersion(row);
           this.stmts.remove.run(row.id);
           n++;
         }
       }
-      if (aliasesChanged) this.setMeta('facetsDirty', '1');
     });
     return n;
   }
 
-  private loadDocs(where: string, ...params: (string | number)[]): DocTuple[] {
+  // live versions of documents
+  private loadDocs(where: string, ...params: (string | number)[]): Version[] {
+    const out: Version[] = [];
+    for (const row of this.db.prepare(`select id, ts, hash, doc from docs where doc is not null and (${where}) order by id`).iterate(...params)) {
+      out.push({ doc: toTuple(row), hash: row.hash as string });
+    }
+    return out;
+  }
+
+  // the versions of documents a segment holds, live or not
+  private segmentDocs(p: string): DocTuple[] {
     const out: DocTuple[] = [];
-    for (const row of this.db.prepare(`select id, ts, doc from docs where doc is not null and (${where}) order by id`).iterate(...params)) {
-      const [text, facets, payload] = JSON.parse(row.doc as string);
-      out.push([Number(row.id), Number(row.ts), text, facets, payload]);
+    for (const row of this.db.prepare(`
+      select m.id, coalesce(v.ts, d.ts) as ts, coalesce(v.doc, d.doc) as doc from members m
+      left join versions v on v.id = m.id and v.hash = m.hash
+      left join docs d on d.id = m.id and d.hash = m.hash
+      where m.seg = ? order by m.id
+    `).iterate(p)) {
+      if (row.doc == null) throw new Error(`the state database is missing a version of document ${row.id} in segment ${p}`);
+      out.push(toTuple(row));
     }
     return out;
   }
 
   // Makes a segment of these documents, and records them as its members and as living there.
-  private addSegment(docs: DocTuple[]): string {
-    const info = writeSegment(this.out, docs, this.opts);
-    // (if a live segment has identical content, these documents' versions are already its members)
-    this.db.prepare('insert or ignore into segs (path, docs, min_id, max_id, dict) values (?, ?, ?, ?, ?)')
-      .run(info.path, info.docs, info.minId, info.maxId, JSON.stringify(info.dict));
-    const member = this.db.prepare('insert or ignore into members (seg, id) values (?, ?)');
+  private addSegment(docs: Version[]): string {
+    const opts = segmentOptions(this.opts);
+    const info = writeSegment(this.out, docs.map(d => d.doc), opts);
+    this.db.prepare('insert into segs (path, docs, min_id, max_id, dict, opts) values (?, ?, ?, ?, ?, ?)')
+      .run(info.path, info.docs, info.minId, info.maxId, JSON.stringify(info.dict), JSON.stringify(opts));
+    const member = this.db.prepare('insert into members (seg, id, hash) values (?, ?, ?)');
     const live = this.db.prepare('update docs set seg = ? where id = ?');
     for (const d of docs) {
-      member.run(info.path, d[0]);
-      live.run(info.path, d[0]);
+      member.run(info.path, d.doc[0], d.hash);
+      live.run(info.path, d.doc[0]);
     }
     return info.path;
   }
@@ -327,6 +357,8 @@ export class Indexer {
   private dropSegment(p: string): void {
     this.db.prepare('delete from segs where path = ?').run(p);
     this.db.prepare('delete from members where seg = ?').run(p);
+    // older versions no segment holds any more
+    this.db.prepare('delete from versions where not exists (select 1 from members m where m.id = versions.id and m.hash = versions.hash)').run();
   }
 
   private liveCount(p: string): number {
@@ -334,41 +366,42 @@ export class Indexer {
   }
 
   /**
-   * Writes the current state as a new version of the published index: flushes and merges segments
-   * as needed, writes the recent segment, facet files and manifest (the manifest last, so a client
-   * never sees it before what it references), and removes files the manifest no longer references.
-   * Throws, changing nothing, if a segment recorded in the state database is missing from the output
-   * directory.
+   * Updates the state for a new version of the published index (flushing and merging segments as
+   * needed), then writes the output directory to match the state: whatever segments are missing,
+   * the recent segment, facet files and manifest, each only if it's different (the manifest last, so
+   * a client never sees it before what it references), and removes files no longer referenced.
    */
   publish(opts: PublishOptions = {}): PublishResult {
-    this.checkSegmentsExist();
     const { flushed, merged, rewritten } = this.transaction(() => this.compact(opts));
+    const removedFiles = this.render();
+    const manifest = JSON.parse(fs.readFileSync(path.join(this.out, 'manifest.json'), 'utf8')) as Manifest;
+    return { manifest, flushed, merged, rewritten, removedFiles };
+  }
+
+  // Writes the output directory as a function of the state. Returns the files removed.
+  private render(): string[] {
+    for (const row of this.db.prepare('select path, opts from segs').all() as unknown as SegRow[]) this.renderSegment(row);
     const recent = this.writeRecent();
     const facets = this.writeFacets();
-    const segments = this.segmentInfos();
     const manifest: Manifest = {
       format: FORMAT,
-      published: Date.now(),
       bucketBits: this.opts.bucketBits,
       tsGroupBits: this.opts.tsGroupBits,
       recent,
       facets,
-      segments,
+      segments: this.segmentInfos(),
     };
-    writeFileAtomic(path.join(this.out, 'manifest.json'), stringifyManifest(manifest));
-    const removedFiles = this.removeUnreferenced(manifest);
-    return { manifest, flushed, merged, rewritten, removedFiles };
+    writeIfChanged(path.join(this.out, 'manifest.json'), stringifyManifest(manifest));
+    return this.removeUnreferenced(manifest);
   }
 
-  private checkSegmentsExist(): void {
-    for (const { path: p } of this.db.prepare('select path from segs').all() as { path: string }[]) {
-      if (!fs.existsSync(path.join(this.out, p, 'ts.bin'))) {
-        throw new Error(
-          `segment ${p}, recorded in the state database, is missing from ${this.out}. The state database and ` +
-          'the output directory must be kept together: restore the output directory, or delete the state ' +
-          'database and rebuild from every source document.',
-        );
-      }
+  // Writes a segment's files if they're missing, from the versions of documents it holds.
+  private renderSegment(row: SegRow): void {
+    if (fs.existsSync(path.join(this.out, row.path))) return;
+    const info = writeSegment(this.out, this.segmentDocs(row.path), JSON.parse(row.opts) as SegmentOptions);
+    if (info.path !== row.path) {
+      fs.rmSync(path.join(this.out, info.path), { recursive: true, force: true });
+      throw new Error(`segment ${row.path} can't be written again: it was made by a different version of this library. Delete the state database and rebuild.`);
     }
   }
 
@@ -429,20 +462,19 @@ export class Indexer {
   private writeRecent(): Versioned | null {
     const recentDocs = this.loadDocs('seg is null');
     if (recentDocs.length === 0) return null;
-    const lines = recentDocs.map(d => JSON.stringify(d)).join(',\n');
+    const lines = recentDocs.map(d => JSON.stringify(d.doc)).join(',\n');
     const version = sha(lines).slice(0, 16);
     const recent = { path: 'recent.json', version };
-    writeFileAtomic(path.join(this.out, recent.path), `{"version":"${version}","docs":[\n${lines}\n]}\n`);
+    writeIfChanged(path.join(this.out, recent.path), `{"version":"${version}","docs":[\n${lines}\n]}\n`);
     return recent;
   }
 
-  // Facet values and aliases, rewritten when they've changed.
+  // Each facet's values and aliases.
   private writeFacets(): Record<string, Versioned> {
-    const facets: Record<string, Versioned> = JSON.parse(this.getMeta('facets') ?? '{}');
-    if (this.getMeta('facetsDirty') == null && Object.values(facets).every(f => fs.existsSync(path.join(this.out, f.path)))) return facets;
-    // a facet stays published (perhaps with no values) once it has been, so that queries for it
-    // keep meaning a facet filter
-    const byFacet = new Map<string, Map<string, string[]>>(Object.keys(facets).map(f => [f, new Map()]));
+    // a facet stays (perhaps with no values) once it has had one, so that queries for it keep
+    // meaning a facet filter
+    const known = JSON.parse(this.getMeta('facetNames') ?? '[]') as string[];
+    const byFacet = new Map<string, Map<string, string[]>>(known.map(f => [f, new Map()]));
     for (const row of this.db.prepare('select facet, value, alias from aliases order by facet, value, alias').iterate()) {
       const f = row.facet as string;
       if (!byFacet.has(f)) byFacet.set(f, new Map());
@@ -455,11 +487,11 @@ export class Indexer {
       const lines = [...m.entries()].map(v => JSON.stringify(v)).join(',\n');
       const version = sha(lines).slice(0, 16);
       out[f] = { path: `facets/${f}.json`, version };
-      writeFileAtomic(path.join(this.out, out[f].path), `{"version":"${version}","values":[${lines === '' ? '' : `\n${lines}\n`}]}\n`);
+      writeIfChanged(path.join(this.out, out[f].path), `{"version":"${version}","values":[${lines === '' ? '' : `\n${lines}\n`}]}\n`);
     }
-    this.setMeta('facets', JSON.stringify(out));
-    this.db.prepare(`delete from meta where k = 'facetsDirty'`).run();
-    return out;
+    const names = [...byFacet.keys()].sort();
+    if (names.length !== known.length) this.setMeta('facetNames', JSON.stringify(names));
+    return Object.fromEntries(names.map(f => [f, out[f]]));
   }
 
   private segmentInfos(): SegmentInfo[] {
@@ -494,7 +526,9 @@ export class Indexer {
   }
 }
 
-function writeFileAtomic(file: string, body: string | Uint8Array): void {
+// Writes a file, unless it already has this content.
+function writeIfChanged(file: string, body: string): void {
+  if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === body) return;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${crypto.randomBytes(4).toString('hex')}`;
   fs.writeFileSync(tmp, body);
@@ -506,4 +540,10 @@ function stringifyManifest(m: Manifest): string {
   const { segments, ...rest } = m;
   const head = JSON.stringify(rest).slice(0, -1);
   return `${head},"segments":[\n${segments.map(s => JSON.stringify(s)).join(',\n')}\n]}\n`;
+}
+
+// a document from a database row with id, ts and doc (JSON [text, facets, payload])
+function toTuple(row: Record<string, unknown>): DocTuple {
+  const [text, facets, payload] = JSON.parse(row.doc as string);
+  return [Number(row.id), Number(row.ts), text, facets, payload];
 }

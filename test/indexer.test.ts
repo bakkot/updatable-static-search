@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { Indexer, parseOptionAssignments, validateIndexerOptions } from '../src/build/indexer.ts';
+import { Indexer, parseOptionAssignments, validateIndexerOptions, type InputDoc } from '../src/build/indexer.ts';
 import { SearchIndex } from '../src/client/search.ts';
 import { fsFetch, tmpDir } from './helpers.ts';
 
@@ -52,24 +52,52 @@ test('documents without keys are always added; with keys, replaced', () => {
   ix.close();
 });
 
-test('publishing refuses an output directory that lost segments the state database records', () => {
-  const dir = tmpDir('missing');
+// every file in a directory, with its contents
+function snapshot(dir: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const f of (fs.readdirSync(dir, { recursive: true }) as string[]).sort()) {
+    const p = path.join(dir, f);
+    if (fs.statSync(p).isFile()) out.set(f, fs.readFileSync(p).toString('base64'));
+  }
+  return out;
+}
+
+test('the output directory is a function of the state database', async () => {
+  const dir = tmpDir('pure');
   const state = path.join(dir, 'state.db');
   const out = path.join(dir, 'out');
-  let ix = new Indexer(state, out, { recentMaxDocs: 2 });
-  ix.upsert([{ key: 'a', ts: 1, text: 'one' }, { key: 'b', ts: 2, text: 'two' }]);
-  assert.equal(ix.publish().flushed, true);
-  ix.close();
-  const manifest = fs.readFileSync(path.join(out, 'manifest.json'), 'utf8');
-  fs.rmSync(out, { recursive: true });
-  fs.mkdirSync(out);
-  fs.writeFileSync(path.join(out, 'manifest.json'), manifest);
-  ix = new Indexer(state, out);
-  ix.upsert([{ key: 'c', ts: 3, text: 'three' }]);
-  assert.throws(() => ix.publish(), /is missing from .*restore the output directory, or delete the state database/s);
-  // nothing was published
-  assert.equal(fs.readFileSync(path.join(out, 'manifest.json'), 'utf8'), manifest);
-  ix.close();
+  using ix = new Indexer(state, out, { recentMaxDocs: 5, mergeFactor: 2, maxDeadFraction: 0.5 });
+  let ts = 0;
+  const words = ['apple', 'banana', 'cherry', 'date'];
+  let maxVersions = 0;
+  let merges = 0;
+  for (let round = 0; round < 12; round++) {
+    const docs: InputDoc[] = [];
+    for (let i = 0; i < 4; i++, ts++) {
+      docs.push({ key: `k${ts}`, ts, text: `${words[ts % 4]} ${ts}`, facets: { author: { value: `a${ts % 3}`, aliases: [`name${ts % 3}`] } } });
+    }
+    // edits and deletions of older documents, whose old versions stay in segments for a while
+    if (round > 2) docs.push({ key: `k${round}`, ts: round, text: `edited ${round}` });
+    ix.upsert(docs);
+    if (round > 3) ix.delete([`k${round + 7}`]);
+    merges += ix.publish({ purge: round === 9 }).merged;
+    maxVersions = Math.max(maxVersions, (ix.db.prepare('select count(*) as n from versions').get() as { n: number }).n);
+    const before = snapshot(out);
+    // publishing again changes nothing
+    const again = ix.publish();
+    assert.deepEqual(again.removedFiles, []);
+    assert.deepEqual(snapshot(out), before, `round ${round}: republished`);
+    // and a deleted output directory is recreated exactly
+    fs.rmSync(out, { recursive: true });
+    ix.publish();
+    assert.deepEqual(snapshot(out), before, `round ${round}: recreated`);
+  }
+  assert.ok(maxVersions > 0 && merges > 0, `${maxVersions} ${merges}`);
+  const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+  assert.deepEqual((await index.search('edited')).results.length, 9);
+  // old versions are kept only while a segment holds them
+  ix.publish({ purge: true });
+  assert.equal((ix.db.prepare('select count(*) as n from versions').get() as { n: number }).n, 0);
 });
 
 test('an option given as undefined keeps the saved value', async () => {

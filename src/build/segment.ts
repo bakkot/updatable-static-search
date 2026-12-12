@@ -47,6 +47,13 @@ export const DEFAULT_SEGMENT_OPTIONS: SegmentOptions = {
   commonMinFraction: 0.005,
 };
 
+export const SEGMENT_OPTION_NAMES = Object.keys(DEFAULT_SEGMENT_OPTIONS) as (keyof SegmentOptions)[];
+
+/** Just the options which affect a segment's contents. */
+export function segmentOptions(opts: SegmentOptions): SegmentOptions {
+  return Object.fromEntries(SEGMENT_OPTION_NAMES.map(k => [k, opts[k]])) as unknown as SegmentOptions;
+}
+
 export function commonThreshold(docs: number, opts: SegmentOptions): number {
   return Math.max(2, Math.min(opts.commonMinDf, Math.ceil(docs * opts.commonMinFraction)));
 }
@@ -60,9 +67,12 @@ export function sha(buf: Uint8Array | string): string {
 }
 
 // Writes the documents (sorted by id) as a segment under `root`/seg/, returning its manifest entry.
+// The segment's path is a hash of its uncompressed contents, so the same documents and options always
+// make the same segment.
 export function writeSegment(root: string, docs: DocTuple[], opts: SegmentOptions): Omit<SegmentInfo, 'dead'> {
   if (docs.length === 0) throw new Error('empty segment');
-  const files = new Map<string, Buffer>();
+  // uncompressed
+  const files = new Map<string, Uint8Array>();
 
   // the document store, and timestamp ranges per group
   const buckets = new Map<number, DocTuple[]>();
@@ -78,8 +88,8 @@ export function writeSegment(root: string, docs: DocTuple[], opts: SegmentOption
     if (range == null) groups.set(g, [docs[i][1], docs[i][1]]);
     else groups.set(g, [Math.min(range[0], docs[i][1]), Math.max(range[1], docs[i][1])]);
   }
-  for (const [b, list] of buckets) files.set(bucketName(b), compress(JSON.stringify(list)));
-  files.set('ts.bin', compress(encodeTsIndex([...groups].map(([g, [min, max]]) => [g, min, max]))));
+  for (const [b, list] of buckets) files.set(bucketName(b), Buffer.from(JSON.stringify(list)));
+  files.set('ts.bin', encodeTsIndex([...groups].map(([g, [min, max]]) => [g, min, max])));
 
   // postings, ascending
   const postings = new Map<string, number[]>();
@@ -114,13 +124,13 @@ export function writeSegment(root: string, docs: DocTuple[], opts: SegmentOption
   let block = new ByteWriter();
   let prevTerm = '';
   const flushBlock = () => {
-    files.set(`t${dict.length - 1}.bin`, compress(block.finish()));
+    files.set(`t${dict.length - 1}.bin`, block.finish());
     block = new ByteWriter();
   };
   let packs = 0;
   let pack = new ByteWriter();
   const flushPack = () => {
-    files.set(`p${packs}.bin`, compress(pack.finish()));
+    files.set(`p${packs}.bin`, pack.finish());
     packs++;
     pack = new ByteWriter();
   };
@@ -173,7 +183,7 @@ export function writeSegment(root: string, docs: DocTuple[], opts: SegmentOption
   if (!fs.existsSync(dir)) {
     const tmp = path.join(root, 'seg', `.tmp-${crypto.randomBytes(6).toString('hex')}`);
     fs.mkdirSync(tmp, { recursive: true });
-    for (const n of names) fs.writeFileSync(path.join(tmp, n), files.get(n)!);
+    for (const n of names) fs.writeFileSync(path.join(tmp, n), compress(files.get(n)!));
     fs.renameSync(tmp, dir);
   }
   return { path: rel, docs: docs.length, minId: docs[0][0], maxId: docs[docs.length - 1][0], dict };
