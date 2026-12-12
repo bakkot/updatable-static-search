@@ -13,6 +13,37 @@ with git, pushes under 1 KB. See [EVALUATION.md](EVALUATION.md) for measurements
 No runtime dependencies. Requires Node 23.6+ to build (it uses `node:sqlite` and runs TypeScript
 directly); the client runs in any modern browser (it uses `fetch` and `DecompressionStream`).
 
+## How it fits together
+
+There are three steps, and each makes files that need different handling:
+
+| Step | Makes | What to do with it |
+|---|---|---|
+| `npm run build`, once | `dist/search-client.min.js` (the browser client) | Serve it with your site, next to the page that searches. |
+| Each update: `upsert`/`delete`, then `publish` | The **state database** (e.g. `state/search.db`) | Keep it, privately, between runs; don't publish it. It holds every document and what's been published. |
+| | The **output directory** (e.g. `site/search/`) | Publish all of it as static files, with deletions, and keep it between runs. Its URL is what the client opens. |
+
+The state database and the output directory are a pair. Each publish builds on both. Lose the
+output directory and you must restore it; lose the database and you must rebuild from all your
+source documents. Keep the database outside the output directory, and give the output directory to
+the index alone: publishing deletes whatever in its `seg/` and `fields/` the manifest no longer
+references.
+
+What a publish changes in the output directory:
+
+- `manifest.json`, `recent.json` and `fields/*.json` are rewritten in place. They're small, and git
+  delta-compresses them well, so a typical update pushes under a kilobyte.
+- `seg/<hash>/` directories appear when the recent documents are flushed into an indexed segment,
+  or segments are merged, and the ones they replace are deleted. A segment directory's contents
+  never change, so a host or CDN may cache `seg/` indefinitely. `manifest.json` must be revalidated
+  (the client asks for that), and the client fetches the other mutable files with a version in
+  the URL.
+
+To deploy, sync the whole output directory, deletions included (a `git add -A` and push, or
+`rsync --delete`). Upload in one step, or upload `manifest.json` last, so that a client never reads
+a manifest naming segments that aren't there yet. Deleting old segments at once is safe: a client
+still using the old manifest gets a 404, reloads the manifest and carries on.
+
 ## Usage
 
 The package isn't published. From a checkout:
@@ -64,11 +95,9 @@ timestamp. A document without a key is always added as a new one, so a source th
 documents (re-reading a day's log, say) needs stable keys, made up if need be (e.g. day and line
 number); the key is also what an edit or deletion refers to.
 
-Keep both the state database and the output directory between runs: they're one unit. The output
-directory must be the index's own (publishing deletes anything in its `seg/` and `fields/` that the
-manifest doesn't reference), and the state database must not be inside it. If the output directory
-is lost, restore it (`publish` refuses to run when it's missing segments the database records); if
-the database is lost, rebuild from every source document into a fresh output directory.
+Keep the state database and the output directory together, as described in "How it fits
+together" above. `publish` refuses to run if the output directory is missing segments the database
+records.
 
 Options (`new Indexer(state, out, { recentMaxDocs: 500 })`, see `IndexerOptions`) are checked when
 the indexer is opened and saved in the state database.
