@@ -2,13 +2,13 @@
 
 Full-text search over large, growing collections of short documents (chat messages, log lines, posts),
 served as plain static files. A build tool keeps the index in a local SQLite database and publishes
-it incrementally; a small browser client (13 KB minified, no wasm) answers queries by fetching only
+it incrementally; a small browser client (14 KB minified, no wasm) answers queries by fetching only
 the blocks it needs, mostly in parallel.
 
 Built for [matrix-archive-bot](https://github.com/bakkot/matrix-archive-bot)'s chat archives, and
 evaluated against its current FTS5 + sql.js-httpvfs setup on the same data. In brief: typical queries
 take 3 round trips with the manifest cached (0.15–0.3 s at 40 ms latency, vs 15–60 sequential
-requests and 0.7–2.7 s), the index is 22% of the size, a typical update pushes under 1 KB (vs
+requests and 0.7–2.7 s), the index is 23% of the size, a typical update pushes under 1 KB (vs
 ~17 KB), and results are identical. See
 [EVALUATION.md](EVALUATION.md) for the numbers.
 
@@ -44,6 +44,11 @@ which reads JSON lines (`{"key":…, "ts":…, "text":…}` or `{"delete": key}`
 static-search --state state/search.db --out site/search updates.jsonl
 ```
 
+Edited and deleted documents stop matching at once, but their old text stays in published segment
+files until the segment is rewritten: when over a quarter of it is obsolete (`maxDeadFraction`), when
+it is merged, or on `publish({ purge: true })` (`--purge`), which rewrites every segment holding
+obsolete text. (Git history and caches keep old copies regardless.)
+
 Documents are numbered in (timestamp, arrival) order: within a batch, by timestamp; each new
 document gets the next id, and ids are never reused. Results are ordered by id. So a document which
 arrives later than newer ones is placed after them, and an edit which changes a timestamp keeps the
@@ -64,6 +69,10 @@ const page = await index.search('author:bakkot "array prototype" after:2024', { 
 for (const r of page.results) console.log(r.ts, r.text, r.payload);
 const next = await index.search('...', { cursor: page.cursor });   // the next page
 ```
+
+`SearchIndex.open` takes `cacheBytes` (roughly how much memory to spend caching index files;
+default 64 MB) and `logLimit` (how many requests to keep in `requestLog()`; default 1000). `search`
+takes a `signal`, to abandon a search that's been superseded (e.g. as the user types).
 
 Query syntax:
 
@@ -124,15 +133,17 @@ covers most terms) or a list of posting chunks with their id ranges and counts.
 **Postings.** Document ids, newest first, as varint gaps, in ~8 KB chunks. Chunks of several terms
 are packed into ~16 KB files. Field values (`author:…`) are terms too.
 
-**Bigrams of common words.** Each segment flags its 1000 most frequent words in the dictionary and
+**Bigrams of common words.** Each segment flags its 2000 most frequent words in the dictionary and
 indexes every adjacent pair of them as a term. Without this, a phrase of common words which is itself
 rare (`"spec the"`: both words in tens of thousands of messages, together in sequence in 245) could
 only be found by checking every message containing both words against the document store, which
 measured at 600 requests and 3.6 MB for one page. With it, the client adds a clause per adjacent pair
 of a phrase: the bigram's postings in segments where both words are flagged common, and the rarer
-word's elsewhere (where the pair is rare enough to check against the text). Bigrams add about 25%
-to the index. (A word is common in a segment if it's among its 1000 most frequent and in at least 100
-documents.)
+word's elsewhere (where the pair is rare enough to check against the text). Bigrams add about 30%
+to the index. A word is common in a segment if it's among its 2000 most frequent and in at least 100
+documents, or 0.5% of them if that's fewer, so that a small segment covers roughly the same words as
+a big one (otherwise a phrase can be cheap on a bulk-built index but expensive after a year of
+incremental updates).
 
 **Document store.** Per segment, documents (text, fields, payload, timestamp) bucketed by
 `id >> 6`, so the client finds a document's block from its id alone.
@@ -172,10 +183,11 @@ LSM-style:
   state). The big historical segment is never rewritten by everyday updates.
 - An edit or deletion of a document in an indexed segment adds its id to that segment's `dead` list
   in the manifest; the client drops dead postings, and finds the new version (if any) in the recent
-  segment. The stale postings disappear at the next merge involving the segment.
+  segment. The stale postings disappear at the next merge involving the segment, or when over a
+  quarter of a segment is obsolete, which rewrites it alone.
 
 The build state (`node:sqlite`) holds every document, which segment holds its live version, each
-segment's members, and field aliases.
+segment's members, and field aliases with a count of the live documents giving each.
 
 ## Code
 
@@ -205,5 +217,7 @@ node eval/compare.ts tc39                         # results vs FTS5
 node eval/cost.ts tc39                            # costs in Node over a simulated network
 node eval/bench.ts tc39                           # costs in headless Chrome, both engines
 node eval/replay.ts                               # update replay with git push sizes
+node eval/longrun.ts tc39                         # years of daily publishes, with edits and deletions
+node eval/layout.ts STATE SITE --opts '{...}'      # query costs with segments rebuilt with other options
 node eval/bench/build.ts && node eval/server.ts  # then https://localhost:8443/demo/
 ```
