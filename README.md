@@ -1,17 +1,16 @@
 # static-search
 
-Full-text search over large, growing collections of short documents (chat messages, log lines, posts),
-served as plain static files. A build tool keeps the index in a local SQLite database and publishes
-it incrementally; a small browser client (16 KB minified, no wasm) answers queries by fetching only
-the blocks it needs, mostly in parallel.
+Client-side search for large static sites with incremental updates, e.g. chatlogs. If you're fine
+rebuilding the whole index whenever something changes, you should probably use something like
+[Pagefind](https://pagefind.app/).
 
-Built for [matrix-archive-bot](https://github.com/bakkot/matrix-archive-bot)'s chat archives. On
-an archive of 1.08 million chat messages, the published index is 83 MB, a typical query takes 3 round
-trips once the manifest is loaded (0.15–0.3 s at 40 ms latency), and a typical update, published
-with git, pushes under 1 KB. See [EVALUATION.md](EVALUATION.md) for measurements.
+Built for [matrix-archive-bot](https://github.com/bakkot/matrix-archive-bot). On an archive of 1.08
+million chat messages, the published index is 83 MB, a typical query takes 3 round trips once the
+manifest is loaded (0.15–0.3 s at 40 ms latency), and a typical update, published with git, pushes
+under 1 KB.
 
-No runtime dependencies. Requires Node 24+ to build (it uses `node:sqlite`, `using`, and runs TypeScript
-directly); the client runs in any modern browser (it uses `fetch` and `DecompressionStream`).
+Requires Node 24+ to build (it uses `node:sqlite`, `using`, and runs TypeScript directly); the
+client runs in any modern browser (it uses `fetch` and `DecompressionStream`).
 
 ## Usage
 
@@ -23,42 +22,24 @@ npm run build   # dist/: the indexer, client and CLI as JS with type declaration
                 # and dist/search-client.min.js, the client as one ES module for browsers
 ```
 
-The imports below (`static-search/build`, `static-search/client`) work from a project which has
-installed this one (e.g. `npm install ../static-search`, after building it). On a plain static
-site, copy `dist/search-client.min.js` next to your page and import it directly:
-
-```html
-<script type="module">
-  import { SearchIndex } from './search-client.min.js';
-  const index = await SearchIndex.open('./search/');
-</script>
-```
-
-Using it involves three sets of files:
-
-- **The browser client**, `dist/search-client.min.js`, from `npm run build`. Serve it with your site.
-- **The state database** (e.g. `state/search.db`), which the indexer creates and keeps up to date.
-  It holds every document. Keep it between runs, and don't publish it.
-- **The output directory** (e.g. `site/search/`), written by each `publish`. Serve it as static files;
-  its URL is what the client opens. Keep it between runs too, and don't put anything else in it:
-  publishing removes files it no longer needs.
-
-Each publish rewrites a few small files in place (`manifest.json`, `recent.json`, `facets/`), and
-sometimes adds and removes segment directories under `seg/`. To deploy, sync the whole directory,
-deletions included (e.g. commit with `git add -A` and push). If the upload isn't atomic, upload
-`manifest.json` last. Files under `seg/` never change, so they can be cached indefinitely.
+State for the index is maintained in a sqlite db that does not need to be published, from which the
+published index files are derived. You upload the index files and point the client's search script
+at that directory.
 
 ### Building and updating an index
 
 ```ts
 import { Indexer } from 'static-search/build';
 
-// takes the state database, and the output directory
-// if you don't use the `using` syntax, you must manually call `indexer.close()` when you're done with it
+// takes the state database and the output directory
+// if you don't use the `using` syntax, you must manually call `indexer.close()` when you're done
+// with it
 using indexer = new Indexer('state/search.db', 'site/search');
 indexer.upsert([
   {
-    key: '$event-id',            // identity in the source, to edit or delete it later
+    // key is unique within the index; used to edit or delete it later
+    // if omitted, a random key is generated
+    key: '$event-id',
     ts: 1796740455565,           // ms since the epoch
     text: 'Array.prototype.at is stage 4',
     // searchable by `author:bakkot` (or `author:@bakkot:matrix.org`); optional
@@ -68,61 +49,68 @@ indexer.upsert([
   },
 ]);
 indexer.delete(['$other-event-id']);
-indexer.publish();   // writes a new version of site/search/
+indexer.publish();   // writes a new version of site/search/ to disk
 ```
 
-`facets` is for filtering: an object whose keys are facet names (here `author`) and whose
-values are the document's value for that facet, or an array of several. A query `name:x` keeps the
-documents with a matching value for facet `name`. Each value is either a string, or
-`{ value, aliases }`: a query matches a value by the value itself or any of its aliases (an exact
-match if there is one, otherwise by prefix), so the value can be a stable id (`@bakkot:matrix.org`)
-while people search by name (`author:bakkot`). Facet names are lowercase letters, digits and `_`,
-starting with a letter (`after`, `before` and `during` are reserved for dates).
+The `Indexer` constructor takes an optional third argument of tuning options, such as how many new
+documents to collect before indexing them (see `IndexerOptions`). The defaults should suit most
+uses.
+
+`facets` is for filtering: an object whose keys are facet names (here `author`) and whose values are
+the document's value for that facet, or an array of several. A query `name:x` keeps the documents
+with a matching value for facet `name`. Each value is either a string, or `{ value, aliases }`: a
+query matches a value by the value itself or any of its aliases (an exact match if there is one,
+otherwise by prefix), so the value can be a stable id (`@bakkot:matrix.org`) while people search by
+name (`author:bakkot`). Facet names are lowercase letters, digits and `_`, starting with a letter
+(`after`, `before` and `during` are reserved for dates). To resolve queries involving a facet the
+client downloads and caches the list of all of that facet's values and their aliases, so facets suit
+things with a modest number of distinct values, like authors or channel names.
 
 `payload` is for display: it isn't indexed or searched, just stored and handed back with each result
 (a link to the message, say). Results also include the document's facet values (without aliases).
 
-Call `upsert`/`delete`/`publish` as often as you like. Re-upserting an unchanged document **with the
-same key** is a no-op, and a publish that changes nothing rewrites nothing but the manifest's
-timestamp. A document without a key is always added as a new one, so a source that may replay
-documents (re-reading a day's log, say) needs stable keys, made up if need be (e.g. day and line
-number); the key is also what an edit or deletion refers to.
+Call `upsert`/`delete`/`publish` as often as you like. Upserting a document whose key already exists
+replaces that document, or does nothing if it's unchanged, and a publish with nothing new does
+nothing. A document without a key is always added as a new one, so if you may add the same document
+again (re-reading a day's log, say), give it a stable key of your own (e.g. day and line number).
 
-Options (`new Indexer(state, out, { recentMaxDocs: 500 })`, see `IndexerOptions`) are checked when
-the indexer is opened and saved in the state database.
+Edited and deleted documents stop matching at once, but their old text stays in published segment
+files until the segment is rewritten: when over a quarter of it is obsolete (`maxDeadFraction`),
+when it is merged, or on `publish({ purge: true })` (`--purge`), which rewrites every segment
+holding obsolete text. If you want to ensure deleted things become inaccessible you'll need to purge
+(and also rewrite git history and any other caches, of course).
 
-There is also a CLI, which reads JSON lines (`{"key":…, "ts":…, "text":…}` or `{"delete": key}`)
-from files or stdin, applies them, and publishes:
+There is also a CLI, which reads `.jsonl` files (or stdin) whose lines are JSON objects in the
+format expected by `upsert` or `{"delete": key}`, applies them, and publishes:
 
 ```sh
 node src/cli.ts --state state/search.db --out site/search updates.jsonl    # in a checkout
 static-search --state state/search.db --out site/search updates.jsonl      # once installed
 ```
 
-Edited and deleted documents stop matching at once, but their old text stays in published segment
-files until the segment is rewritten: when over a quarter of it is obsolete (`maxDeadFraction`), when
-it is merged, or on `publish({ purge: true })` (`--purge`), which rewrites every segment holding
-obsolete text. (Git history and caches keep old copies regardless.)
+### Publishing
 
-Documents are numbered in (timestamp, arrival) order: within a batch, by timestamp; each new
-document gets the next id, and ids are never reused. Results are ordered by id. So a document which
-arrives later than newer ones is placed after them, and an edit which changes a timestamp keeps the
-document's place; date filters still use the real timestamps. The client sorts each page by
-timestamp, so this only shows across page boundaries. This suits sources which arrive in roughly
-chronological order, like a chat log; pagination returns every match exactly once either way.
+The first time you `.publish()` it will write the whole index to the output directory. Subsequent
+calls will do nothing if there have been no changes; with changes, a few small files are rewritten
+and sometimes segment directories under `seg/` are added or removed. To deploy, sync the whole
+directory, deletions included (e.g. commit with `git add -A` and push). If the upload isn't atomic,
+upload `manifest.json` last. Files under `seg/` never change (although they may be deleted), so they
+can be cached indefinitely.
 
-A facet's published values and aliases are those of live documents: an alias
-goes away when the last document giving it is edited or deleted. A facet stays known once published,
-even with no values left, so `author:bob` never turns into a text search.
+`.publish()` may remove anything else in the output directory, so don't put your own stuff there.
 
 ### Searching
 
-```ts
-import { SearchIndex } from 'static-search/client';
+Copy `dist/search-client.min.js` to your site and import it (or, if your site is built with a
+bundler, import `static-search/client`). Open the index at the URL where you published the output
+directory:
 
-const index = await SearchIndex.open('https://example.com/search/');
+```js
+import { SearchIndex } from './search-client.min.js';
+
+const index = await SearchIndex.open('./search/');
 const query = 'author:bakkot "array prototype" after:2024';
-const options = { order: 'newest', limit: 25 } as const;
+const options = { order: 'newest', limit: 25 };
 const page = await index.search(query, options);
 for (const r of page.results) console.log(r.ts, r.text, r.payload);
 if (page.cursor !== null) {
@@ -132,58 +120,36 @@ if (page.cursor !== null) {
 }
 ```
 
-`SearchIndex.open` takes `cacheBytes` (roughly how much memory to spend caching index files;
-default 64 MB), `maxConcurrent` (requests in flight; default 32) and `logLimit` (how many requests
-to keep in `requestLog()`; default 1000). `search` takes a `signal`, to abandon a search that's been
-superseded (e.g. as the user types): an aborted search rejects with the signal's reason, whatever
-stage it was at. Invalid options are a `RangeError`, an invalid query a `QueryError`.
+Results come in the order documents were first added (by timestamp, among documents added in the
+same `upsert` call).
+
+To get the next page, pass the previous page's `cursor` along with the same query and options.
+Documents added in between don't shift the pages.
+
+`search` also takes a `signal` (an `AbortSignal`), to abandon a search that's no longer wanted.
+`SearchIndex.open` takes `cacheBytes`, roughly how much memory to use for caching (default 64 MB),
+and `maxConcurrent`, how many requests to have in flight at once (default 32). An invalid query
+throws a `QueryError`.
 
 Query syntax:
 
 | | |
 |---|---|
 | `word` | documents containing the word |
-| `Array.prototype.at`, `don't` | a word that splits into several tokens is a phrase of them |
+| `two words` | documents containing both words, not necessarily in sequence |
 | `"a phrase"` | the words in sequence |
-| `decorat*` | prefix (at least 3 characters); also `"a phr"*` |
-| `author:bakkot` | facet filter; resolves partial and alternate names (aliases) to values |
-| `after:2024-01`, `before:2024`, `during:2024-03-05` | date filters (UTC) |
+| `Array.prototype.at`, `don't` | a word with punctuation inside it is a phrase: the same as `"Array prototype at"` |
+| `decorat*` | words starting with `decorat` (at least 3 characters); also `"a phr"*` |
+| `author:bakkot` | documents with that facet value, matched by value, alias or prefix |
+| `after:2024-01`, `before:2024`, `during:2024-03-05`, `after:2024-03-05T14:30` | timestamp filters (UTC) |
 
-All parts must match. Tokens are runs of Unicode letters and numbers, lowercased, with diacritics
-removed, so `@user` and `#tc39` find `user` and `tc39`, and `don't` finds "don't" but not "don".
+All parts must match. Matching ignores case, accents on Latin, Greek and Cyrillic letters, and
+punctuation around words. Chinese and Japanese text isn't split into words, so a search finds only
+whole runs of characters between spaces or punctuation.
 
-Pagination is by cursor, a position in id order, so documents added between pages don't shift them.
-Pages are chosen in id order and then sorted by timestamp, so the cursor is the id of the page's last
-result in id order, not necessarily of its last displayed result: always pass `page.cursor` as is.
-If the index is republished while a client is using it and a file it needs has gone, the client
-reloads the manifest and resumes from its cursor. A client refuses an index in a format it doesn't
-know (after an upgrade, update the client too).
-
-### In matrix-archive-bot
-
-`eval/` shows the mapping: `toDoc` in `eval/common.ts` turns a row into a document, and
-`eval/replay.ts` does incremental updates. To index a room:
-
-- For each day whose search signature changed, compute each event's row with `rowFor` and upsert it
-  as `toDoc` does:
-
-  ```ts
-  indexer.upsert([{
-    key: event.id ?? `${day}/${dayIdx}`,   // IRC lines have no id: day and position are stable
-    ts,
-    text: content.body,
-    facets: { author: { value: senderId, aliases: [shortName, senderName] } },
-    payload: { n: senderName, i: idx, t: thread, r: thread_role },
-  }]);
-  ```
-
-  Delete the keys of events whose row is now null (hidden, deleted). Unchanged documents are
-  skipped, so re-upserting a whole day is cheap. Then `publish()` once per room.
-- Keep each room's state database (e.g. under `state/`, outside `logs/docs/`) along with the
-  published `_indexes/ROOM/`; losing the database means rebuilding the room from scratch.
-- On the search page, open the room's index with `SearchIndex.open('../_indexes/ROOM/')`; results
-  carry the payload for building links to messages, as `renderEvent` does.
-- Bare words match message text only; senders are found with `author:`.
+If the index is republished while someone is searching it, the client picks up the new version by
+itself. After upgrading this library, rebuild indexes and update the client together: a client
+refuses an index in a format it doesn't know.
 
 ## Design
 
@@ -202,123 +168,72 @@ seg/<hash>/            an immutable indexed segment:
 ```
 
 All `.bin` files are deflate-compressed (`DecompressionStream` decompresses them in the browser).
-No range requests: every block is its own file, so any static host works and every file is cacheable.
 
-**Dictionary.** Each segment's terms, sorted, front-coded, in ~8 KB blocks; the manifest has a
-separator for each block (a string no greater than the block's first term, and greater than every
-term before it, often shorter than either), so a lookup fetches the block of the last separator
-that's no greater than the term: one fetch per term per segment, all in parallel. An entry
-holds the term's document frequency and either its postings inline (if they fit in 48 bytes, which
-covers most terms) or a list of posting chunks with their id ranges and counts.
+**Dictionary.** Each segment's terms, sorted and front-coded, in ~8 KB blocks. The manifest records
+where each block starts, so looking up a term takes one fetch per segment, and all lookups happen in
+parallel. An entry holds the term's document count and either its postings, if they're small (as
+most are), or a list of posting chunks with their id ranges.
 
 **Postings.** Document ids, newest first, as varint gaps, in ~8 KB chunks. Chunks of several terms
 are packed into ~16 KB files. Facet values (`author:…`) are terms too.
 
-**Bigrams of common words.** Each segment flags its 2000 most frequent words in the dictionary and
-indexes every adjacent pair of them as a term. Without this, a phrase of common words which is itself
-rare (`"spec the"`: both words in tens of thousands of messages, together in sequence in 245) could
-only be found by checking every message containing both words against the document store, which
-measured at 600 requests and 3.6 MB for one page. With it, the client adds a clause per adjacent pair
-of a phrase: the bigram's postings in segments where both words are flagged common, and the rarer
-word's elsewhere (where the pair is rare enough to check against the text). Bigrams add about 30%
-to the index. A word is common in a segment if it's among its 2000 most frequent and in at least 100
-documents, or 0.5% of them if that's fewer, so that a small segment covers roughly the same words as
-a big one (otherwise a phrase can be cheap on a bulk-built index but expensive after a year of
-incremental updates).
+**Pairs of common words.** Each segment also indexes every adjacent pair of its most common words
+(up to 2000 of them) as a term. Without this, a rare phrase made of common words, like `"spec the"`,
+could only be found by reading every document containing both words. With it, the client looks up
+the pair directly. This adds about 30% to the index.
 
-**Document store.** Per segment, documents (text, facets, payload, timestamp) bucketed by
-`id >> 6`, so the client finds a document's block from its id alone.
+**Document store.** Each segment's documents (text, timestamp, facets and payload), 64 to a file,
+grouped by id, so the client can tell from an id which file holds it.
 
 ### Evaluating a query
 
-1. With the manifest, look up every term in every segment's dictionary, in parallel, along with the
-   recent segment (which the client indexes in memory) and anything else independent (facet values
-   for `author:`, timestamp indexes for date filters).
-2. Walk the ids in result order in windows. Each window is bounded by chunks of the "lead" clause
-   (the one with fewest remaining postings), whose candidates are then exactly known. Chunks of other
-   clauses are fetched only if their id range contains a candidate; those that very likely will are
-   fetched together with the lead's chunks, to save a round trip. Windows grow geometrically.
-3. Check candidates against the document store, in order, until the page is full. The store is
-   authoritative: the full query (including phrases and date ranges) is checked against each
-   document's text.
+1. Look up every term in every segment's dictionary, all in parallel, along with anything else
+   needed (the recent segment, a facet's values, timestamp indexes for date filters).
+2. Walk through the matching ids in result order, a window at a time. Each window is bounded by
+   postings of the rarest term, so its candidates are known exactly; other terms' postings are
+   fetched only where they could contain a candidate. Windows grow as the search goes on.
+3. Check candidates against the stored documents, in order, until the page is full. This is where
+   phrases and dates are checked exactly.
 
-A page is complete once it's full and every unread chunk in every segment is older than the last
-result. Oldest-first is the mirror image (the client works on "keys", `id` or `-id`). Date ranges
-become id ranges via the segments' timestamp indexes.
-
-Typical cost, with the manifest cached: one round trip for the dictionary, one for postings (none if
-all postings are inline), one for documents. A cold query adds the manifest.
+Typically, once the manifest is loaded, that's three round trips: dictionary, postings (none for
+rare terms, whose postings are in the dictionary) and documents.
 
 ### Updates
 
-LSM-style:
+Updates work like a log-structured merge tree:
 
-- New documents and new versions of edited ones go into the **recent segment**, `recent.json`,
-  one document per line, rewritten on every publish. Since it keeps its path, git delta-compresses
-  each version against the last, so a typical update pushes well under a kilobyte. (Git's thin packs
-  only find delta bases at the same path, which is why the mutable files don't have
-  content-addressed names; the manifest gives their versions, which the client puts in their URLs
-  for caching, and checks against the version inside them.)
-- When the recent segment reaches 1000 documents or 128 KB, it becomes an immutable indexed
-  segment, and when 4 segments of similar size accumulate they are merged (rebuilt from the build
-  state). The big historical segment is never rewritten by everyday updates.
-- An edit or deletion of a document in an indexed segment adds its id to that segment's `dead` list
-  in the manifest; the client drops dead postings, and finds the new version (if any) in the recent
-  segment. The stale postings disappear at the next merge involving the segment, or when over a
-  quarter of a segment is obsolete, which rewrites it alone.
+- New documents, and new versions of edited ones, go into the **recent segment**, `recent.json`:
+  unindexed, one document per line, and rewritten on every publish. Because it keeps the same path,
+  git stores each version as a small diff against the last, so a typical update pushes well under a
+  kilobyte.
+- When the recent segment reaches 1000 documents or 128 KB, it becomes an indexed segment, and when
+  4 segments of similar size build up they're merged into one. So the big segments holding old
+  documents are rarely rewritten.
+- Editing or deleting a document in an indexed segment adds its id to that segment's list of
+  obsolete ids in the manifest, which the client skips. The segment drops the old version when it's
+  next rewritten.
 
-The build state (`node:sqlite`) holds every document, which segment holds its live version, each
-segment's members, and facet aliases with a count of the live documents giving each.
-
-## Code
-
-- `src/tokenizer.ts`, `src/query.ts`: shared by the indexer and client.
-- `src/format.ts`, `src/bytes.ts`: the published format.
-- `src/build/`: the indexer and segment writer. `src/cli.ts`: the CLI.
-- `src/client/`: the client.
-- `test/`: unit tests, and randomized end-to-end tests against brute force through updates, edits,
-  deletions, flushes and merges. `test/package/`: a smoke test of the built package.
-- `eval/`: the evaluation on matrix-archive-bot's data (see below, and EVALUATION.md).
-
-```sh
-npm test            # tests
-npm run typecheck
-npm run build       # dist/: JS and type declarations, and dist/search-client.min.js for browsers
-npm run test:dist   # builds, then tests the built package as a consumer would import it
-```
+The state database holds every document and records which segment each one is in.
 
 ## Comparison to FTS5 + sql.js-httpvfs
 
-matrix-archive-bot's original search is an SQLite FTS5 database per room, queried in the browser
-by SQLite compiled to wasm (sql.js-httpvfs) reading the database file with range requests. On the
-same data ([EVALUATION.md](EVALUATION.md) has the details):
+matrix-archive-bot's original search was an SQLite FTS5 database per room, queried in the browser by
+SQLite compiled to wasm (sql.js-httpvfs) reading the database file with range requests. On the same
+data, measured in headless Chrome at 40 ms latency and 10 Mbit/s:
 
 | | FTS5 + sql.js-httpvfs | static-search |
 |---|---|---|
 | Size, all 35 rooms | 447.5 MB | 105.1 MB |
-| Typical query, index already opened | 15–60 sequential requests, 0.7–2.7 s | 3 round trips, 0.15–0.3 s |
+| Typical query, index already opened | 15–60 sequential requests, 0.7–2.7 s | 3 rounds of parallel requests, 0.15–0.3 s |
 | Typical query, nothing loaded | 2.3–4.5 s (incl. 1.3 MB of wasm) | 0.25–0.4 s (incl. 16 KB of JS) |
 | Slowest query tested | over 60 s | 0.5–0.6 s |
 | Typical update push (5-minute batch, busy day) | 16.8 KB | 0.9 KB |
 
-Results were identical for every query tested, in both orders, with FTS5 restricted to the message
-text: FTS5 also matched bare words against sender names, which here is `author:` instead.
-
-### Running the evaluation
-
-Needs a checkout of matrix-archive-bot in `matrix-archive-bot/` (ignored by git) with its logs and
-its dependencies installed (`npm ci` there: the eval uses its model code, and its sql.js-httpvfs
-for the FTS5 benchmark), and Chrome (`CHROME=/path/to/chrome`; the default is the macOS location).
-Outputs go to `eval-out/` (ignored). The scripts take `--help`.
+## Contributing
 
 ```sh
-node eval/extract.ts "TC39 Delegates" "#whatwg"   # rows, as the bot indexes them
-node eval/build.ts tc39 fts5 ours                 # both indexes; also: whatwg
-node eval/compare.ts tc39                         # results vs FTS5
-node eval/cost.ts tc39                            # costs in Node over a simulated network
-node eval/bench.ts tc39                           # costs in headless Chrome, both engines
-node eval/replay.ts                               # update replay with git push sizes
-node eval/longrun.ts tc39                         # years of daily publishes, with edits and deletions
-node eval/layout.ts STATE SITE --opt name=value  # query costs with segments rebuilt with other options
-node eval/bench/build.ts && node eval/server.ts  # then https://localhost:8443/demo/
+npm ci
+npm run typecheck
+npm run test
+npm run test:dist
 ```
