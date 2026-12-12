@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Command-line indexer: applies updates from JSON lines on stdin (or files), then publishes.
 //
-//   static-search --state build/state.db --out site/search [--option name=value ...] [file.jsonl ...]
+//   static-search --state build/state.db --out site/search [--purge] [--option name=value ...] [file.jsonl ...]
 //
 // Each line is either a document to add or replace:
 //   {"key": "...", "ts": 1700000000000, "text": "...", "fields": {"author": {"value": "...", "aliases": ["..."]}}, "payload": {...}}
@@ -21,12 +21,14 @@ const { values, positionals } = parseArgs({
     state: { type: 'string' },
     out: { type: 'string' },
     option: { type: 'string', multiple: true, default: [] },
+    purge: { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
   },
 });
 
 if (values.help || values.state == null || values.out == null) {
-  console.error(`usage: static-search --state <state.db> --out <dir> [--option name=value ...] [file.jsonl ...]
+  console.error(`usage: static-search --state <state.db> --out <dir> [--purge] [--option name=value ...] [file.jsonl ...]
+  --purge: rewrite every segment holding deleted documents or old versions of edited ones
 options (and defaults): ${Object.entries(DEFAULT_OPTIONS).map(([k, v]) => `${k}=${v}`).join(' ')}`);
   process.exit(values.help ? 0 : 1);
 }
@@ -68,12 +70,13 @@ for (const input of inputs) {
   }
 }
 flush();
-const result = indexer.publish();
+const result = indexer.publish({ purge: values.purge });
 indexer.close();
 console.log(JSON.stringify({
   ...counts,
   flushed: result.flushed,
   merged: result.merged,
+  rewritten: result.rewritten,
   segments: result.manifest.segments.length,
   recentDocs: result.manifest.recent != null,
   removedFiles: result.removedFiles.length,

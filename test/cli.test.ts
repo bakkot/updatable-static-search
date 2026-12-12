@@ -20,7 +20,7 @@ test('cli applies upserts and deletions, then publishes', async () => {
     { delete: 'b' },
   ].map(x => JSON.stringify(x)).join('\n'));
   const res = JSON.parse(execFileSync(process.execPath, [CLI, '--state', state, '--out', out, '--option', 'recentMaxDocs=1', input], { encoding: 'utf8' }));
-  assert.deepEqual(res, { added: 2, updated: 0, unchanged: 0, deleted: 1, flushed: true, merged: 0, segments: 1, recentDocs: false, removedFiles: 0 });
+  assert.deepEqual(res, { added: 2, updated: 0, unchanged: 0, deleted: 1, flushed: true, merged: 0, rewritten: 0, segments: 1, recentDocs: false, removedFiles: 0 });
   const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
   const page = await index.search('hello author:x');
   assert.deepEqual(page.results.map(r => [r.text, r.payload]), [['hello world', { n: 1 }]]);

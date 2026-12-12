@@ -2,9 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
 import { Indexer, type InputDoc } from '../src/build/indexer.ts';
-import { SearchIndex } from '../src/client/search.ts';
+import { SearchIndex, type SearchPage } from '../src/client/search.ts';
 import { matches, parseQuery, resolveFieldValue, type FieldFilter } from '../src/query.ts';
 import { tokenize } from '../src/tokenizer.ts';
 import { fsFetch, rng, tmpDir } from './helpers.ts';
@@ -107,7 +108,7 @@ for (const commonWords of [0, 5, 1000]) test(`search matches brute force through
         const got: number[] = [];
         let cursor: number | null = null;
         for (let page = 0; page < 100; page++) {
-          const p = await index.search(query, { order, limit: 7, cursor });
+          const p: SearchPage = await index.search(query, { order, limit: 7, cursor });
           got.push(...p.results.map(x => x.id));
           for (const x of p.results) assert.equal((x.payload as { key: string }).key, [...ids].find(([, id]) => id === x.id)![0]);
           cursor = p.cursor;
@@ -115,7 +116,7 @@ for (const commonWords of [0, 5, 1000]) test(`search matches brute force through
         }
         assert.deepEqual(got, want, `round ${round}, query ${JSON.stringify(query)}, ${order}`);
         if (round % 5 === 0) {
-          const first = await small.search(query, { order, limit: 7 });
+          const first: SearchPage = await small.search(query, { order, limit: 7 });
           assert.deepEqual(first.results.map(x => x.id), want.slice(0, 7), `small cache: round ${round}, query ${JSON.stringify(query)}, ${order}`);
           assert.ok(small.requestLog().length <= 3);
         }
@@ -320,5 +321,50 @@ test('the client cache stays within its budget and forgets segments which are go
   const ac = new AbortController();
   ac.abort(new Error('superseded'));
   await assert.rejects(index.search('common', { signal: ac.signal }), /superseded/);
+  indexer.close();
+});
+
+test('segments are rewritten when mostly obsolete, or all of them on purge', async () => {
+  const dir = tmpDir('purge');
+  const out = path.join(dir, 'out');
+  const indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 10 });
+  const docs: InputDoc[] = [];
+  for (let i = 0; i < 40; i++) docs.push({ key: `k${i}`, ts: i, text: `doc${i} common` });
+  indexer.upsert(docs);
+  indexer.publish();
+  // everything published, as text in some file (document buckets are deflated JSON)
+  const published = () => {
+    let all = '';
+    for (const f of fs.readdirSync(out, { recursive: true }) as string[]) {
+      const p = path.join(out, f);
+      if (!fs.statSync(p).isFile()) continue;
+      all += f.endsWith('.bin') ? zlib.inflateRawSync(fs.readFileSync(p)).toString('latin1') : fs.readFileSync(p, 'latin1');
+    }
+    return all;
+  };
+  assert.ok(published().includes('doc3 common'));
+
+  // 10% obsolete: kept, with a dead list
+  indexer.delete(['k1', 'k2', 'k3', 'k4']);
+  let res = indexer.publish();
+  assert.equal(res.rewritten, 0);
+  assert.deepEqual(res.manifest.segments[0].dead, [1, 2, 3, 4]);
+  assert.ok(published().includes('doc3 common'));
+  // purge: rewritten without them
+  res = indexer.publish({ purge: true });
+  assert.equal(res.rewritten, 1);
+  assert.deepEqual(res.manifest.segments.map(s => [s.docs, s.dead]), [[36, []]]);
+  assert.ok(!published().includes('doc3 common'));
+
+  // over 25% obsolete: rewritten
+  indexer.upsert(Array.from({ length: 10 }, (_, i) => ({ key: `k${10 + i}`, ts: 10 + i, text: `edited${i} common` })));
+  res = indexer.publish();
+  assert.equal(res.rewritten, 1);
+  assert.equal(res.flushed, true);
+  assert.deepEqual(res.manifest.segments.map(s => s.dead), [[], []]);
+  const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+  const all = await index.search('common', { limit: 100, order: 'oldest' });
+  assert.deepEqual(all.results.map(r => r.id), [0, ...Array.from({ length: 35 }, (_, i) => i + 5)]);
+  assert.equal((await index.search('edited3')).results[0].id, 13);
   indexer.close();
 });

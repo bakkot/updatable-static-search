@@ -44,6 +44,8 @@ export interface IndexerOptions extends SegmentOptions {
   recentMaxBytes: number;
   // merge this many indexed segments of similar size
   mergeFactor: number;
+  // rewrite a segment when more than this fraction of its documents are obsolete (edited or deleted)
+  maxDeadFraction: number;
 }
 
 export const DEFAULT_OPTIONS: IndexerOptions = {
@@ -51,12 +53,21 @@ export const DEFAULT_OPTIONS: IndexerOptions = {
   recentMaxDocs: 1000,
   recentMaxBytes: 128 * 1024,
   mergeFactor: 4,
+  maxDeadFraction: 0.25,
 };
+
+export interface PublishOptions {
+  // rewrite every segment holding obsolete versions of documents, so that no published file has the
+  // text of a deleted document or the old text of an edited one (git history aside)
+  purge?: boolean;
+}
 
 export interface PublishResult {
   manifest: Manifest;
   flushed: boolean;
   merged: number;
+  // segments rewritten to drop obsolete documents
+  rewritten: number;
   removedFiles: string[];
 }
 
@@ -264,9 +275,10 @@ export class Indexer {
   }
 
   // Writes the current state as a new version of the published index.
-  publish(): PublishResult {
+  publish(opts: PublishOptions = {}): PublishResult {
     let flushed = false;
     let merged = 0;
+    let rewritten = 0;
     this.transaction(() => {
       // flush the recent segment if it's too big
       const recent = this.db.prepare('select count(*) as n, coalesce(sum(length(doc)), 0) as bytes from docs where seg is null and doc is not null').get() as { n: number; bytes: number };
@@ -277,21 +289,30 @@ export class Indexer {
 
       // merge segments of similar size: tier t holds segments with about recentMaxDocs * mergeFactor^t live documents
       for (;;) {
-        const segs = (this.db.prepare('select path from segs order by min_id').all() as { path: string }[]).map(r => r.path);
+        const segs = this.db.prepare('select path, docs from segs order by min_id').all() as { path: string; docs: number }[];
         const tiers = new Map<number, string[]>();
         let empty: string | null = null;
-        for (const p of segs) {
+        let stale: string | null = null;
+        for (const { path: p, docs } of segs) {
           const n = this.liveCount(p);
           if (n === 0) {
             empty = p;
             break;
           }
+          if (stale == null && n < docs && (opts.purge || (docs - n) / docs > this.opts.maxDeadFraction)) stale = p;
           const tier = Math.max(0, Math.floor(Math.log(n / this.opts.recentMaxDocs) / Math.log(this.opts.mergeFactor) + 1e-9));
           if (!tiers.has(tier)) tiers.set(tier, []);
           tiers.get(tier)!.push(p);
         }
         if (empty != null) {
           this.dropSegment(empty);
+          continue;
+        }
+        if (stale != null) {
+          const docs = this.loadDocs('seg = ?', stale);
+          this.dropSegment(stale);
+          this.addSegment(docs);
+          rewritten++;
           continue;
         }
         const full = [...tiers.entries()].sort((a, b) => a[0] - b[0]).find(([, list]) => list.length >= this.opts.mergeFactor);
@@ -372,7 +393,7 @@ export class Indexer {
         }
       }
     }
-    return { manifest, flushed, merged, removedFiles };
+    return { manifest, flushed, merged, rewritten, removedFiles };
   }
 }
 
