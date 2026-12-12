@@ -15,13 +15,15 @@ directly); the client runs in any modern browser (it uses `fetch` and `Decompres
 
 ## How it fits together
 
-There are three steps, and each makes files that need different handling:
+Three things are produced, and each needs different handling:
 
-| Step | Makes | What to do with it |
-|---|---|---|
-| `npm run build`, once | `dist/search-client.min.js` (the browser client) | Serve it with your site, next to the page that searches. |
-| Each update: `upsert`/`delete`, then `publish` | The **state database** (e.g. `state/search.db`) | Keep it, privately, between runs; don't publish it. It holds every document and what's been published. |
-| | The **output directory** (e.g. `site/search/`) | Publish all of it as static files, with deletions, and keep it between runs. Its URL is what the client opens. |
+- **The browser client**, `dist/search-client.min.js`, made once by `npm run build`. Serve it with
+  your site, alongside the page that searches.
+- **The state database** (e.g. `state/search.db`), created when you first open an `Indexer` and
+  updated by every `upsert`, `delete` and `publish`. It holds every document and a record of what's
+  been published. Keep it between runs, and don't publish it.
+- **The output directory** (e.g. `site/search/`), written by `publish`. Publish all of it as static
+  files, deletions included, and keep it between runs too. Its URL is what the client opens.
 
 The state database and the output directory are a pair. Each publish builds on both. Lose the
 output directory and you must restore it; lose the database and you must rebuild from all your
