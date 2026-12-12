@@ -2,7 +2,7 @@
 
 Full-text search over large, growing collections of short documents (chat messages, log lines, posts),
 served as plain static files. A build tool keeps the index in a local SQLite database and publishes
-it incrementally; a small browser client (14 KB minified, no wasm) answers queries by fetching only
+it incrementally; a small browser client (16 KB minified, no wasm) answers queries by fetching only
 the blocks it needs, mostly in parallel.
 
 Built for [matrix-archive-bot](https://github.com/bakkot/matrix-archive-bot)'s chat archives, and

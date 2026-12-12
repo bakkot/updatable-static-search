@@ -12,7 +12,7 @@ numbers are from `eval/` scripts (see the README for how to run them) on 2026-12
 | Size, all 35 rooms | 447.5 MB (427 MiB) | 105.1 MB (23%) |
 | Size, irc-whatwg (1.08M messages) | 352.6 MB | 83.4 MB |
 | Typical query, manifest cached | 15–60 sequential requests, 0.7–2.7 s | 3 round trips, 0.15–0.3 s |
-| Typical query, cold | 2.3–4.5 s (1.3 MB wasm, then the above) | 5 round trips (incl. 14 KB library), 0.25–0.4 s |
+| Typical query, cold | 2.3–4.5 s (1.3 MB wasm, then the above) | 5 round trips (incl. 16 KB library), 0.25–0.4 s |
 | Rare phrase of common words (`"spec the"`, irc-whatwg) | 214 requests, 9.8 s | 3 round trips, 0.39 s |
 | Rare phrase, less common word (`"prototype the"`, irc-whatwg) | 773 requests, 35 s | 4 round trips, 0.24 s |
 | Typical update push (5-minute batch, busy day) | 16.8 KB, 8 files | 0.9 KB, 2 files |
