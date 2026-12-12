@@ -1,8 +1,9 @@
 import { SearchIndex } from '../../src/client/search.ts';
 
-export async function open(base: string) {
+// warm: also wait for the recent segment, which is fetched as soon as the manifest arrives
+export async function open(base: string, warm = true) {
   const idx = await SearchIndex.open(base);
-  await idx.search('zzzzzzzz'); // the recent segment is loaded with the manifest
+  if (warm) await idx.search('zzzzzzzz');
   return idx;
 }
 

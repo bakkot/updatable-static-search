@@ -79,9 +79,11 @@ export class Fetcher {
     });
   }
 
-  // a mutable JSON file, revalidated with the server
-  async fresh<T>(path: string): Promise<T> {
-    return JSON.parse(new TextDecoder().decode(await this.raw(path, { cache: 'no-cache' }))) as T;
+  // a mutable JSON file, revalidated with the server; `bust` also bypasses caches in between
+  // (e.g. a CDN which may serve a stale copy for a while)
+  async fresh<T>(path: string, bust = false): Promise<T> {
+    const url = bust ? `${path}?r=${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}` : path;
+    return JSON.parse(new TextDecoder().decode(await this.raw(url, { cache: bust ? 'no-store' : 'no-cache' }))) as T;
   }
 }
 

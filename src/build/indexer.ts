@@ -209,14 +209,10 @@ export class Indexer {
   // Makes a segment of these documents, and records them as its members and as living there.
   private addSegment(docs: DocTuple[]): string {
     const info = writeSegment(this.out, docs, this.opts);
-    const existing = this.db.prepare('select 1 from segs where path = ?').get(info.path);
-    if (existing != null) {
-      // identical content to a live segment (can happen if a merge is redone); nothing to record
-      return info.path;
-    }
-    this.db.prepare('insert into segs (path, docs, min_id, max_id, dict) values (?, ?, ?, ?, ?)')
+    // (if a live segment has identical content, these documents' versions are already its members)
+    this.db.prepare('insert or ignore into segs (path, docs, min_id, max_id, dict) values (?, ?, ?, ?, ?)')
       .run(info.path, info.docs, info.minId, info.maxId, JSON.stringify(info.dict));
-    const member = this.db.prepare('insert into members (seg, id) values (?, ?)');
+    const member = this.db.prepare('insert or ignore into members (seg, id) values (?, ?)');
     const live = this.db.prepare('update docs set seg = ? where id = ?');
     for (const d of docs) {
       member.run(info.path, d[0]);

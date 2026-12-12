@@ -45,13 +45,21 @@ function summarize(log: LogEntry[], ms: number, results: number): Measure {
 const LATENCY = 40;
 const MBPS = 10;
 
+export const TIMEOUT_MS = 60_000;
+
 async function timed(server: Server, page: Page, expr: string): Promise<Measure> {
   server.setNetwork(LATENCY, MBPS);
   const start = server.log.length;
-  const r = await page.eval<{ ms: number; results: number }>(expr);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const r = await Promise.race([
+    page.eval<{ ms: number; results: number }>(expr),
+    new Promise<null>(res => (timer = setTimeout(() => res(null), TIMEOUT_MS))),
+  ]);
+  clearTimeout(timer);
   const log = server.log.slice(start);
   server.setNetwork(0, Infinity);
-  return summarize(log, r.ms, r.results);
+  // timed out: the page is closed by the caller, which stops its requests
+  return summarize(log, r?.ms ?? Infinity, r?.results ?? NaN);
 }
 
 export async function benchOurs(chrome: Chrome, server: Server, room: string, q: string, warm: boolean, order = 'newest'): Promise<Measure> {
@@ -63,7 +71,7 @@ export async function benchOurs(chrome: Chrome, server: Server, room: string, q:
     await page.eval(`(async () => { const m = await import('/bench/ours.js'); window.m = m; window.idx = await m.open(${JSON.stringify(base)}); })()`);
     m = await timed(server, page, `(async () => { const t = performance.now(); const r = await m.query(idx, ${q1}, '${order}'); return { ms: performance.now() - t, results: r.results }; })()`);
   } else {
-    m = await timed(server, page, `(async () => { const t = performance.now(); const m = await import('/bench/ours.js'); const idx = await m.open(${JSON.stringify(base)}); const r = await m.query(idx, ${q1}, '${order}'); return { ms: performance.now() - t, results: r.results }; })()`);
+    m = await timed(server, page, `(async () => { const t = performance.now(); const m = await import('/bench/ours.js'); const idx = await m.open(${JSON.stringify(base)}, false); const r = await m.query(idx, ${q1}, '${order}'); return { ms: performance.now() - t, results: r.results }; })()`);
   }
   await page.close();
   return m;
@@ -90,7 +98,7 @@ async function main() {
   buildBench();
   const server = await startServer(SITE, path.join(OUT, 'cert'));
   const chrome = await Chrome.launch();
-  const f = (m: Measure | null) => (m == null ? 'n/a | | | ' : `${m.requests} | ${m.kb.toFixed(0)} | ${m.chain} | ${m.ms.toFixed(0)}`);
+  const f = (m: Measure | null) => (m == null ? 'n/a | | | ' : `${m.requests}${m.ms === Infinity ? '+' : ''} | ${m.kb.toFixed(0)} | ${m.chain} | ${m.ms === Infinity ? `> ${TIMEOUT_MS / 1000} s` : m.ms.toFixed(0)}`);
   console.log(`${room}, ${LATENCY} ms latency, ${MBPS} Mbit/s; per query: requests | KB | longest chain | ms to first page`);
   console.log(`| Query | results | ours warm | | | | ours cold | | | | FTS5 warm | | | | FTS5 cold | | | |`);
   console.log(`|---|---|${'---|'.repeat(16)}`);

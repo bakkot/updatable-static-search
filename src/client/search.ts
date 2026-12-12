@@ -122,9 +122,9 @@ export class SearchIndex {
     return idx;
   }
 
-  // Fetches the current manifest. Called automatically when a file of the old one has gone.
-  async reload(): Promise<void> {
-    const m = await this.fetcher.fresh<Manifest>('manifest.json');
+  // Fetches the current manifest. Called automatically (with `bust`) when a file of the old one has gone.
+  async reload(bust = false): Promise<void> {
+    const m = await this.fetcher.fresh<Manifest>('manifest.json', bust);
     this.manifest = m;
     const segByPath = new Map<string, Seg>();
     this.segs = m.segments.map(info => {
@@ -177,7 +177,7 @@ export class SearchIndex {
         // the index was republished and a file we wanted was removed: start again from the cursor
         if (e instanceof NotFoundError && reloads < 3) {
           reloads++;
-          await this.reload();
+          await this.reload(true);
           continue;
         }
         throw e;

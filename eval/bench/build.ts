@@ -16,6 +16,15 @@ export function buildBench(): void {
     fs.copyFileSync(path.join(httpvfs, 'sql.js-httpvfs', 'dist', f), path.join(out, f));
   }
   fs.writeFileSync(path.join(out, 'index.html'), '<!doctype html><meta charset="utf-8"><title>bench</title>\n');
+
+  // the demo page
+  const demo = path.join(SITE, 'demo');
+  fs.mkdirSync(demo, { recursive: true });
+  esbuild.buildSync({
+    entryPoints: [path.join(import.meta.dirname, '..', '..', 'src', 'client', 'browser.ts')],
+    outfile: path.join(demo, 'search-client.js'), bundle: true, minify: true, format: 'esm', logLevel: 'warning',
+  });
+  fs.copyFileSync(path.join(import.meta.dirname, '..', 'demo', 'index.html'), path.join(demo, 'index.html'));
 }
 
 if (import.meta.main) buildBench();
