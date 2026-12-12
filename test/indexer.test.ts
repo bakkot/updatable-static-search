@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { Indexer, parseOptionAssignments, validateIndexerOptions, type InputDoc } from '../src/build/indexer.ts';
+import { Indexer, validateIndexerOptions, type InputDoc } from '../src/build/indexer.ts';
 import { SearchIndex } from '../src/client/search.ts';
 import { fsFetch, tmpDir } from './helpers.ts';
 
@@ -30,15 +30,6 @@ test('invalid indexer options are rejected at once, saving nothing', () => {
   // zero is fine where it means something
   new Indexer(state, out, { commonWords: 0, inlineBytes: 0, maxDeadFraction: 0 }).close();
   validateIndexerOptions({ commonWords: 0 });
-});
-
-test('option assignments from a command line', () => {
-  assert.deepEqual(parseOptionAssignments(['recentMaxDocs=10', 'commonMinFraction=0.5']), { recentMaxDocs: 10, commonMinFraction: 0.5 });
-  assert.throws(() => parseOptionAssignments(['recentMaxDocs=oops']), /recentMaxDocs must be a number, not "oops"/);
-  assert.throws(() => parseOptionAssignments(['recentMaxDocs=']), /malformed/);
-  assert.throws(() => parseOptionAssignments(['recentMaxDocs']), /malformed/);
-  assert.throws(() => parseOptionAssignments(['toString=1']), /unknown option toString/);
-  assert.throws(() => parseOptionAssignments(['mergeFactor=1']), /mergeFactor/);
 });
 
 test('documents without keys get random ones; with keys, are replaced', () => {

@@ -63,18 +63,3 @@ export function validateIndexerOptions(opts: object, complete = false): asserts 
 export function definedOptions(opts: Partial<IndexerOptions>): Partial<IndexerOptions> {
   return Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined));
 }
-
-/** Parses `name=value` assignments (as given on a command line) into validated options. */
-export function parseOptionAssignments(assignments: readonly string[]): Partial<IndexerOptions> {
-  const out: Record<string, number> = {};
-  for (const a of assignments) {
-    const m = /^([A-Za-z]+)=(.+)$/.exec(a);
-    if (m == null) throw new RangeError(`malformed option "${a}": use name=value`);
-    if (!Object.hasOwn(RULES, m[1])) throw new RangeError(`unknown option ${m[1]}`);
-    const v = Number(m[2]);
-    if (m[2].trim() === '' || Number.isNaN(v)) throw new RangeError(`option ${m[1]} must be a number, not "${m[2]}"`);
-    out[m[1]] = v;
-  }
-  validateIndexerOptions(out);
-  return out;
-}

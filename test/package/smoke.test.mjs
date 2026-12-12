@@ -5,13 +5,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 
 import { Indexer } from 'static-search/build';
 import { SearchIndex } from 'static-search/client';
 import * as bundle from 'static-search/client.min.js';
-
-const root = path.join(import.meta.dirname, '..', '..');
 
 function fsFetch(dir) {
   return async url => {
@@ -55,13 +52,4 @@ test('the built package builds an index, and both client builds search it, page 
     assert.equal(exact.results.length, 15);
     assert.deepEqual((await index.search(query, { ...options, limit: 15, cursor: exact.cursor })).results, []);
   }
-});
-
-test('the built CLI', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'static-search-dist-cli-'));
-  const input = path.join(dir, 'in.jsonl');
-  fs.writeFileSync(input, JSON.stringify({ key: 'a', ts: 1, text: 'hello' }) + '\n');
-  const res = JSON.parse(execFileSync(process.execPath, [path.join(root, 'dist', 'cli.js'), '--state', path.join(dir, 'state.db'), '--out', path.join(dir, 'out'), input], { encoding: 'utf8' }));
-  assert.equal(res.added, 1);
-  assert.ok(fs.existsSync(path.join(dir, 'out', 'manifest.json')));
 });

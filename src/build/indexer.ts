@@ -25,7 +25,7 @@ import { DEFAULT_OPTIONS, definedOptions, validateIndexerOptions, type IndexerOp
 import { FACET_NAME_RE, RESERVED_FACET_NAMES } from '../query.ts';
 import { FORMAT, type DocTuple, type Manifest, type SegmentInfo, type Versioned } from '../format.ts';
 
-export { DEFAULT_OPTIONS, OPTION_NAMES, parseOptionAssignments, validateIndexerOptions, type IndexerOptions } from './options.ts';
+export { DEFAULT_OPTIONS, OPTION_NAMES, validateIndexerOptions, type IndexerOptions } from './options.ts';
 
 export type FacetInput = string | { value: string; aliases?: string[] };
 

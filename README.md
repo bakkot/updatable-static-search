@@ -47,13 +47,7 @@ The `Indexer` constructor takes an optional third argument of tuning options, su
 
 Call `upsert`/`delete`/`publish` as often as you like. Upserting a document whose key already exists replaces that document, or does nothing if it's unchanged, and a publish with nothing new does nothing. A document without a key is always added as a new one, so if you may add the same document again (re-reading a day's log, say), give it a stable key of your own (e.g. day and line number).
 
-Edited and deleted documents stop matching at once, but their old text stays in published segment files until the segment is rewritten: when over a quarter of it is obsolete (`maxDeadFraction`), when it is merged, or on `publish({ purge: true })` (`--purge`), which rewrites every segment holding obsolete text. If you want to ensure deleted things become inaccessible you'll need to purge (and also rewrite git history and any other caches, of course).
-
-There is also a CLI, which reads `.jsonl` files (or stdin) whose lines are JSON objects in the format expected by `upsert` or `{"delete": key}`, applies them, and publishes:
-
-```sh
-npx static-search --state state/search.db --out site/search updates.jsonl
-```
+Edited and deleted documents stop matching at once, but their old text stays in published segment files until the segment is rewritten: when over a quarter of it is obsolete (`maxDeadFraction`), when it is merged, or on `publish({ purge: true })`, which rewrites every segment holding obsolete text. If you want to ensure deleted things become inaccessible you'll need to purge (and also rewrite git history and any other caches, of course).
 
 ### Publishing
 

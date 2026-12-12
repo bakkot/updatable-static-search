@@ -30,9 +30,6 @@
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2"
   },
-  "bin": {
-    "static-search": "dist/cli.js"
-  },
   "exports": {
     "./build": {
       "types": "./dist/build/indexer.d.ts",
