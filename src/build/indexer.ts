@@ -96,9 +96,6 @@ interface Version {
   hash: string;
 }
 
-// the version of the state database's layout
-const SCHEMA = 3;
-
 function prepareStatements(db: DatabaseSync) {
   const s = (sql: string): StatementSync => db.prepare(sql);
   return {
@@ -179,12 +176,6 @@ export class Indexer {
         -- n: how many live documents give the alias
         create table if not exists aliases (facet text, value text, alias text, n integer not null, primary key (facet, value, alias)) without rowid;
       `);
-      const schema = this.getMeta('schema');
-      if (schema == null && this.db.prepare('select 1 from docs limit 1').get() == null) {
-        this.setMeta('schema', String(SCHEMA));
-      } else if (schema !== String(SCHEMA)) {
-        throw new Error(`${statePath} was made by an older version of this library; rebuild it from the source documents`);
-      }
       const stored = this.getMeta('options');
       let opts: IndexerOptions;
       if (stored != null) {
