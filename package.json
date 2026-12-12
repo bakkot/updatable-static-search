@@ -10,11 +10,29 @@
   "scripts": {
     "test": "node --test 'test/**/*.test.ts'",
     "typecheck": "tsc --noEmit",
-    "build:client": "esbuild src/client/browser.ts --bundle --format=esm --outfile=dist/search-client.js"
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && esbuild src/client/browser.ts --bundle --minify --format=esm --outfile=dist/search-client.min.js"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2"
-  }
+  },
+  "bin": {
+    "static-search": "dist/cli.js"
+  },
+  "exports": {
+    "./build": {
+      "types": "./dist/build/indexer.d.ts",
+      "default": "./dist/build/indexer.js"
+    },
+    "./client": {
+      "types": "./dist/client/search.d.ts",
+      "default": "./dist/client/search.js"
+    },
+    "./client.min.js": "./dist/search-client.min.js"
+  },
+  "files": [
+    "dist",
+    "src"
+  ]
 }

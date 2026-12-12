@@ -32,7 +32,7 @@ const { applyModifications, root } = require('./utils.js');
 const ROOM = 'TC39 Delegates';
 const SANITIZED = 'TC39_Delegates';
 const DAY = process.argv[2] ?? '2025-11-19';
-const SEED = Number(process.argv[3] ?? 14);
+const SEED = Number(process.argv[3] ?? 210);
 const DIR = path.join(OUT, 'replay');
 const BATCH_MS = 5 * 60 * 1000;
 
