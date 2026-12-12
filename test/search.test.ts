@@ -238,19 +238,21 @@ test('field values and aliases follow the live documents', async () => {
   assert.deepEqual((await index.search('author:bob')).results.map(r => r.id), [0]);
 
   // deleting the only document by bob makes author:bob find bobby; an alias-only edit is an edit;
-  // an alias stays while any live document gives it
+  // an alias stays while any live document gives it; a field with no values left is still a field
   indexer.delete(['a', 'e']);
+  indexer.upsert([{ key: 'f', ts: 6, text: 'room_2 lobby' }]);
   assert.deepEqual(indexer.upsert([{ key: 'b', ts: 2, text: 'hello', fields: author('bobby', 'rob') }]).updated, 1);
   indexer.upsert([{ key: 'c', ts: 3, text: 'hello', fields: author('carol') }]);
   indexer.publish();
-  assert.deepEqual(await values(), { author: [['bobby', ['rob']], ['carol', ['cc']]] });
+  assert.deepEqual(await values(), { author: [['bobby', ['rob']], ['carol', ['cc']]], room_2: [] });
   const fresh = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
   assert.deepEqual((await fresh.search('author:bob')).results.map(r => r.id), [1]);
-  assert.deepEqual(fs.readdirSync(path.join(out, 'fields')), ['author.json']);
+  assert.deepEqual((await fresh.search('room_2:lobby')).results, []);
+  assert.deepEqual((await fresh.search('"room_2 lobby"')).results.map(r => r.id), [5]);
 
   indexer.upsert([{ key: 'd', ts: 4, text: 'hello', fields: author('carol') }]);
   indexer.publish();
-  assert.deepEqual(await values(), { author: [['bobby', ['rob']], ['carol', []]] });
+  assert.deepEqual(await values(), { author: [['bobby', ['rob']], ['carol', []]], room_2: [] });
   indexer.close();
 });
 
@@ -324,10 +326,28 @@ test('the client cache stays within its budget and forgets segments which are go
   assert.ok(before.every(p => cache.get(`${p}/t0.bin`) == null));
   assert.equal((await index.search('seven', { limit: 100 })).results.length, 28);
 
-  // an aborted search stops
+  // an aborted search stops: one aborted before it starts, even if it would need no requests...
   const ac = new AbortController();
   ac.abort(new Error('superseded'));
   await assert.rejects(index.search('common', { signal: ac.signal }), /superseded/);
+  await assert.rejects(index.search('nonexistentword', { signal: ac.signal }), /superseded/);
+  // ... and one aborted while waiting for the network, at every stage
+  let aborted = 0;
+  for (const q of ['w5', 'common', 'common seven', 'seven after:1970-01-01', 'zzzz']) {
+    for (let delay = 0; delay < 8; delay++) {
+      const fresh = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+      const late = new AbortController();
+      let settled = false;
+      const search = fresh.search(q, { signal: late.signal, limit: 5 });
+      search.then(() => (settled = true), () => (settled = true));
+      for (let t = 0; t < delay; t++) await new Promise(res => setImmediate(res));
+      if (settled) continue;
+      aborted++;
+      late.abort(new Error('late'));
+      await assert.rejects(search, /late/, `${q} ${delay}`);
+    }
+  }
+  assert.ok(aborted > 20, `${aborted}`);
   indexer.close();
 });
 

@@ -58,7 +58,8 @@ chronological order, like a chat log; pagination returns every match exactly onc
 
 Field names are lowercase letters, digits and `_`, starting with a letter (`after`, `before` and
 `during` are reserved). A field's published values and aliases are those of live documents: an alias
-goes away when the last document giving it is edited or deleted.
+goes away when the last document giving it is edited or deleted. A field stays known once published,
+even with no values left, so `author:bob` never turns into a text search.
 
 ### Searching
 
@@ -73,7 +74,8 @@ const next = await index.search('...', { cursor: page.cursor });   // the next p
 
 `SearchIndex.open` takes `cacheBytes` (roughly how much memory to spend caching index files;
 default 64 MB) and `logLimit` (how many requests to keep in `requestLog()`; default 1000). `search`
-takes a `signal`, to abandon a search that's been superseded (e.g. as the user types).
+takes a `signal`, to abandon a search that's been superseded (e.g. as the user types): an aborted
+search rejects with the signal's reason, whatever stage it was at.
 
 Query syntax:
 

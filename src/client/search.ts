@@ -180,7 +180,10 @@ export class SearchIndex {
     let reloads = 0;
     for (;;) {
       try {
+        opts.signal?.throwIfAborted();
         const page = await this.evaluate(q, opts);
+        // (an abort during the last stage still rejects)
+        opts.signal?.throwIfAborted();
         page.stats.requests = this.fetcher.requests - startRequests;
         page.stats.bytes = this.fetcher.bytes - startBytes;
         page.stats.ms = (globalThis.performance?.now() ?? Date.now()) - t0;
@@ -191,6 +194,7 @@ export class SearchIndex {
         if (e instanceof NotFoundError && reloads < 3) {
           reloads++;
           await this.reload(true);
+          opts.signal?.throwIfAborted();
           continue;
         }
         throw e;
@@ -368,6 +372,7 @@ export class SearchIndex {
     });
 
     const [clauses, recentDocs] = await Promise.all([Promise.all(clausePromises), this.recent, ...bounding, resolving]);
+    opts.signal?.throwIfAborted();
 
     const recentMatches: Candidate[] = [];
     for (const d of recentDocs) {
@@ -461,6 +466,7 @@ export class SearchIndex {
             }
           }
           await Promise.all([...selected, ...speculative].map(c => this.loadChunk(c, newest)));
+          opts.signal?.throwIfAborted();
 
           // the lead's candidates in the window
           const seen = new Map<number, Seg>();
@@ -489,6 +495,7 @@ export class SearchIndex {
             for (const l of c.lists) for (const ch of l.chunks) if (ch.keys == null && hasCandidateIn(ch)) needed.push(ch);
           }
           await Promise.all(needed.map(c => this.loadChunk(c, newest)));
+          opts.signal?.throwIfAborted();
 
           // intersect
           for (const c of others) {

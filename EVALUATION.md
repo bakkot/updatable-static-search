@@ -313,7 +313,9 @@ An outside review (`review.md`) raised these; all were addressed except the firs
 - **Stale aliases.** Field values and aliases were never removed, so after deleting the only message
   by `bob`, `author:bob` matched nothing, where it should have fallen back to the prefix match
   `bobby`. Aliases are now counted per live document and published only while some document gives
-  them; an alias-only change counts as an edit.
+  them; an alias-only change counts as an edit. A field stays in the manifest (with an empty value
+  list) after its last value goes, so that `author:bob` stays a filter and doesn't become a text
+  search for "author bob".
 - **Phrases on incrementally built indexes.** Common words were the 1000 most frequent with at least
   100 documents per segment, so 1000-message segments had few, and phrases cheap on a bulk-built index
   were expensive after incremental updates (`"spec the"` on the replay's layout: 86 requests and 427 KB,
@@ -335,7 +337,8 @@ An outside review (`review.md`) raised these; all were addressed except the firs
   dictionary blocks, posting packs, document buckets and timestamp indexes share an LRU cache with a
   byte budget (`cacheBytes`, default 64 MB). Files of segments that were merged away are dropped on
   reload, and the request log keeps the last 1000 entries. A search holds on to the document buckets
-  it's checking, so eviction can't drop one mid-search. Searches take an `AbortSignal`. The randomized
+  it's checking, so eviction can't drop one mid-search. Searches take an `AbortSignal`, checked on
+  entry, after every network stage and before returning, so an aborted search always rejects. The randomized
   test runs a second client with a 500-byte cache.
 - **Obsolete text.** A deleted message's text stayed in its segment's files until a merge, and the
   big historical segment may never merge. Now a segment more than a quarter obsolete is rewritten

@@ -338,7 +338,9 @@ export class Indexer {
     // field values and aliases
     const fields: Record<string, Versioned> = JSON.parse(this.getMeta('fields') ?? '{}');
     if (this.getMeta('fieldsDirty') != null || Object.values(fields).some(f => !fs.existsSync(path.join(this.out, f.path)))) {
-      const byField = new Map<string, Map<string, string[]>>();
+      // a field stays published (perhaps with no values) once it has been, so that queries for it
+      // keep meaning a field filter
+      const byField = new Map<string, Map<string, string[]>>(Object.keys(fields).map(f => [f, new Map()]));
       for (const row of this.db.prepare('select field, value, alias from aliases order by field, value, alias').iterate()) {
         const f = row.field as string;
         if (!byField.has(f)) byField.set(f, new Map());
@@ -351,7 +353,7 @@ export class Indexer {
         const lines = [...m.entries()].map(v => JSON.stringify(v)).join(',\n');
         const version = sha(lines).slice(0, 16);
         fields[f] = { path: `fields/${f}.json`, version };
-        writeFileAtomic(path.join(this.out, fields[f].path), `{"version":"${version}","values":[\n${lines}\n]}\n`);
+        writeFileAtomic(path.join(this.out, fields[f].path), `{"version":"${version}","values":[${lines === '' ? '' : `\n${lines}\n`}]}\n`);
       }
       this.setMeta('fields', JSON.stringify(fields));
       this.db.prepare(`delete from meta where k = 'fieldsDirty'`).run();
