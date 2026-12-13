@@ -14,8 +14,6 @@ Requires Node 24+ to build (it uses `node:sqlite` and `using`); the client runs 
 npm install updatable-static-search
 ```
 
-State for the index is maintained in a sqlite db that does not need to be published, from which the published index files are derived. You upload the index files and point the client's search script at that directory.
-
 ### Building and updating an index
 
 ```ts
@@ -43,6 +41,8 @@ indexer.delete(['$other-event-id']);
 indexer.publish();   // writes a new version of site/search/ to disk
 ```
 
+Keep the SQLite database between builds, outside the output directory.
+
 The `Indexer` constructor takes an optional third argument of tuning options, such as how many new documents to collect before indexing them (see `IndexerOptions`). The defaults should suit most uses.
 
 `facets` is for filtering: an object whose keys are facet names (here `author`) and whose values are the document's value for that facet, or an array of values if it has several (a message in several channels, say). A query `name:x` matches the documents with a matching value (or alias for that value, see below) for facet `name`; if no value or alias matches exactly, it matches values or aliases that start with `x`. To resolve queries involving a facet the client downloads and caches the list of all of that facet's values and their aliases, so facets should be used for things with a modest number of distinct values, like authors or channel names. Facet names must match `[a-z][a-z0-9_]*` and cannot be `before`, `during`, or `after`.
@@ -53,11 +53,11 @@ Aliases are other names for a facet value, for example the display names associa
 
 Upserting a document whose key already exists replaces that document, or does nothing if it's unchanged, and a publish with nothing new does nothing. Upserting a document without a key creates a new one.
 
-Edited and deleted documents stop matching at once, but their old text stays in published segment files until the segment is rewritten: when over a quarter of it is obsolete (`maxDeadFraction`), when it is merged, or on `publish({ purge: true })`, which rewrites every segment holding obsolete text. If you want to ensure deleted things become inaccessible you'll need to purge (and also rewrite git history and any other caches, of course).
+**Deleted or edited text can remain in public files** even after it disappears from search results. To remove obsolete versions immediately, use `publish({ purge: true })` and sync deletions. Git history and caches may still contain copies.
 
 ### Publishing
 
-The first time you `.publish()` it will write the whole index to the output directory. Subsequent calls will do nothing if there have been no changes; with changes, a few small files are rewritten and sometimes segment directories under `seg/` are added or removed. To deploy, sync the whole directory, deletions included (e.g. commit with `git add -A` and push). If the upload isn't atomic, upload `manifest.json` last. Files under `seg/` never change (although they may be deleted), so they can be cached indefinitely.
+The first time you `.publish()` (or if the output directory has been deleted) it will write the whole index to the output directory. Subsequent calls will do nothing if there have been no changes; with changes, a few small files are rewritten and sometimes segment directories under `seg/` are added or removed. To deploy, sync the whole directory, deletions included (e.g. commit with `git add -A` and push). If the upload isn't atomic, upload `manifest.json` last. Files under `seg/` never change (although they may be deleted), so they can be cached indefinitely.
 
 `.publish()` may remove anything else in the output directory, so don't put your own stuff there.
 
@@ -74,11 +74,13 @@ let cursor = null;
 do {
   const page = await index.search(query, { order: 'newest', limit: 25, cursor });
   for (const r of page.results) console.log(r.ts, r.text, r.payload);
-  cursor = page.cursor;   // null when there are no more results
+  cursor = page.cursor;
+  // the last page has a null cursor
+  // it is possible for the last page to be empty
 } while (cursor !== null);
 ```
 
-Results come in the order documents were first added (by timestamp, among documents added in the same `upsert` call).
+Results are ordered by when documents were first added (by timestamp within each `upsert`).
 
 `search` also takes a `signal` (an `AbortSignal`), to cancel a search that's no longer wanted. `SearchIndex.open` takes `cacheBytes`, roughly how much memory to use for caching (default 64 MB), and `maxConcurrent`, how many requests to have in flight at once (default 32). An invalid query throws a `QueryError`.
 
@@ -96,7 +98,7 @@ Query syntax:
 
 All parts must match. Matching ignores case, accents on Latin, Greek and Cyrillic letters, and punctuation around words. Chinese and Japanese text isn't split into words, so a search finds only whole runs of characters between spaces or punctuation.
 
-If the index is republished while someone is searching it, the client picks up the new version by itself. If you update this library and rebuild indexes you will need to also update the client.
+To pick up updates in a long-lived tab, call `await index.reload()`. If you change index formats (i.e. update the library to a new major), you will need to update the client too.
 
 ## Design
 
@@ -136,23 +138,25 @@ Typically, once the manifest is loaded, that's three round trips: dictionary, po
 
 Updates work like a log-structured merge tree:
 
-- New documents, and new versions of edited ones, go into the **recent segment**, `recent.json`: unindexed, one document per line, and rewritten on every publish. Because it keeps the same path, git stores each version as a small diff against the last, so a typical update pushes well under a kilobyte.
+- New documents, and new versions of edited ones, go into the **recent segment**, `recent.json`: unindexed, one document per line, and rewritten on every publish. Keeping the same path lets Git compress each version against the previous one.
 - When the recent segment reaches 1000 documents or 128 KB, it becomes an indexed segment, and when 4 segments of similar size build up they're merged into one. So the big segments holding old documents are rarely rewritten.
-- Editing or deleting a document in an indexed segment adds its id to that segment's list of obsolete ids in the manifest, which the client skips. The segment drops the old version when it's next rewritten.
+- Editing or deleting a document in an indexed segment adds its id to that segment's list of obsolete ids in the manifest, which the client skips. A segment is rewritten when merged, when more than a quarter of it is obsolete (`maxDeadFraction`), or on purge if it contains obsolete documents.
 
 The state database holds every document and records which segment each one is in.
 
 ## Comparison to FTS5 + sql.js-httpvfs
 
-matrix-archive-bot's original search was an SQLite FTS5 database per room, queried in the browser by SQLite compiled to wasm (sql.js-httpvfs) reading the database file with range requests. On the same data, measured in headless Chrome at 40 ms latency and 10 Mbit/s:
+matrix-archive-bot originally used one SQLite FTS5 database per room, queried from the browser with sql.js-httpvfs and range requests. We timed the first page of results for 39 queries in headless Chrome at 40 ms latency and 10 Mbit/s.
 
 | | FTS5 + sql.js-httpvfs | updatable-static-search |
 |---|---|---|
-| Size, all 35 rooms | 447.5 MB | 105.1 MB |
-| Typical query, index already opened | 15–60 sequential requests, 0.7–2.7 s | 3 rounds of parallel requests, 0.15–0.3 s |
-| Typical query, nothing loaded | 2.3–4.5 s (incl. 1.3 MB of wasm) | 0.25–0.4 s (incl. 16 KB of JS) |
-| Slowest query tested | over 60 s | 0.5–0.6 s |
-| Typical update push (5-minute batch, busy day) | 16.8 KB | 0.9 KB |
+| Index size, all 35 rooms (1,266,755 messages) | 447.5 MB | 105.1 MB |
+| Median time, index already open | 1.75 s | 0.19 s |
+| Median rounds of requests, index already open | 38 | 3 |
+| Median time, empty cache | 3.30 s | 0.29 s |
+| Median download, empty cache | 1,652 KiB | 83 KiB |
+| Slowest query, empty cache | over 60 s | 0.56 s |
+| Median Git thin pack (85 five-minute batches, excluding commit metadata) | 16,695 bytes | 764 bytes |
 
 ## Contributing
 
