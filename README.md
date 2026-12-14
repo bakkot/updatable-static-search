@@ -127,11 +127,11 @@ const page = await index.search('array prototype', { limit: 3 });
 
 In A, `array` falls between `ap` and `b`, so the browser requests `A/t1.bin`. Likewise, `prototype` falls between `pr` and `s`, so it requests `A/t8.bin`. The browser can request both files at once.
 
-**3. Use the dictionary entries to decide which lists to fetch.** `A/t1.bin` has an entry for each word in its range telling us about the messages within this segment containing that word. Short lists of message ids fit in the entry itself. Longer lists are split int **chunks** and stored in separate files, and the entry gives the location and id range of each chunk.
+**3. Use the dictionary entries to decide which lists to fetch.** `A/t1.bin` has an entry for each word in its range telling us about the messages within this segment containing that word. Short lists of message ids fit in the entry itself. For longer lists, the entry holds the newest 25 ids so a single-word search can often fill its first page immediately. The remaining ids are split into **chunks** in separate files. The entry gives the location and id range of each chunk.
 
 Suppose the entry for `prototype` in `A/t8.bin` lists just three ids, 38,000, 37,500 and 37,000. These are the only messages in A that contain `prototype`. To find the matches in A, the browser needs to check which of these three messages also contain `array`.
 
-Suppose further that the entry for `array` in `A/t1.bin` says its list is split into two chunks, where the chunk in `A/p0.bin` lists the ids of messages between 20,000 and 39,999 that contain `array` and the chunk in `A/p1.bin` does the same for ids 0–19,999.
+Suppose further that the entry for `array` in `A/t1.bin` lists 25 ids above 39,999 and points to two chunks for the rest, where the chunk in `A/p0.bin` lists the ids of messages between 20,000 and 39,999 that contain `array` and the chunk in `A/p1.bin` does the same for ids 0–19,999.
 
 All three ids from the `prototype` list fall in the first range, so the browser only needs to fetch `A/p0.bin`.
 

@@ -58,7 +58,7 @@ export interface Window {
  * chunks after them. Returns null if the lead clause has no postings below `hi`, so no indexed
  * document can match there.
  */
-export function nextWindow(clauses: ClauseLists[], hi: number, loBound: number, windowChunks: number): Window | null {
+export function nextWindow(clauses: ClauseLists[], hi: number, loBound: number, windowChunks: number, tryInline = false): Window | null {
   const remaining = (c: ClauseLists) => {
     let n = 0;
     for (const l of c.lists) for (const ch of l.chunks) if (ch.loKey < hi) n += ch.count;
@@ -72,7 +72,10 @@ export function nextWindow(clauses: ClauseLists[], hi: number, loBound: number, 
   for (const list of lead.lists) {
     let i = 0;
     while (i < list.chunks.length && list.chunks[i].loKey >= hi) i++;
-    const j = Math.min(i + windowChunks, list.chunks.length);
+    // For intersections and filtered queries, include the first external chunk
+    // alongside the inline ids so a short inline prefix doesn't cost a round trip.
+    const extra = !tryInline && list.chunks[i]?.ref === null && list.chunks[i + 1]?.ref != null ? 1 : 0;
+    const j = Math.min(i + windowChunks + extra, list.chunks.length);
     for (let k = i; k < j; k++) selected.push(list.chunks[k]);
     if (j > i && j < list.chunks.length) lo = Math.max(lo, list.chunks[j - 1].loKey);
   }

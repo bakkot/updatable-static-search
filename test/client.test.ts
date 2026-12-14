@@ -8,7 +8,7 @@ import { SearchIndex } from '../src/client/search.ts';
 import type { FetchFn } from '../src/client/fetcher.ts';
 import { fsFetch, tmpDir } from './helpers.ts';
 
-// An index with every kind of file: segments with posting packs (nothing inline), a recent segment,
+// An index with every kind of file: segments with posting packs, a recent segment,
 // a facet, and timestamp indexes.
 function buildIndex(): string {
   const dir = tmpDir('client');
@@ -106,12 +106,12 @@ test('a client refuses an index in another format, before reading anything else'
   const inner = fsFetch(out);
   await assert.rejects(
     SearchIndex.open('mem:/', { fetch: (url, init) => (requested.push(url), inner(url, init)) }),
-    /format 99, but this client reads format 3/,
+    /format 99, but this client reads format 4/,
   );
   assert.deepEqual(requested, ['mem:/manifest.json']);
   // a client already open keeps working with what it has
   await assert.rejects(index.reload(), /format 99/);
-  assert.equal(index.manifest.format, 3);
+  assert.equal(index.manifest.format, 4);
   assert.equal((await index.search('word3')).results.length, 15);
 });
 
@@ -147,14 +147,37 @@ test('an indexed pair replaces both word lists only in segments that index it', 
     recentMaxDocs: 4, commonWords: 2, inlineBytes: 1, packBytes: 1,
   });
   // Only the pair fits inline in the first segment. In the second, neither word is common.
-  for (const texts of [['red fox', 'fox red', 'red', 'fox'], ['red fox', 'blue sky', 'blue sky', 'blue sky']]) {
+  for (const texts of [['red fox', ...Array(30).fill('fox red')], ['red fox', 'blue sky', 'blue sky', 'blue sky']]) {
     indexer.upsert(texts.map(text => ({ text, ts: 1 })));
     indexer.publish();
   }
   const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
   const [first] = index.manifest.segments;
   const page = await index.search('"red fox" red');
-  assert.deepEqual(page.results.map(r => r.id), [4, 0]);
+  assert.deepEqual(page.results.map(r => r.id), [31, 0]);
   assert.ok(!index.requestLog().some(r => r.path.startsWith(first.path + '/p')));
   assert.deepEqual((await index.search('"red red"')).results, []);
+});
+
+test('newest ids fill the first page without a posting fetch, then continue into chunks', async () => {
+  const dir = tmpDir('inline');
+  const out = path.join(dir, 'out');
+  using indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 60, inlineBytes: 0, chunkBytes: 8 });
+  indexer.upsert(Array.from({ length: 60 }, (_, ts) => ({ key: String(ts), ts, text: 'example' })));
+  indexer.publish();
+  const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+  const postings = () => index.requestLog().filter(r => /\/p\d+\.bin$/.test(r.path));
+  const ids = Array.from({ length: 60 }, (_, i) => 59 - i);
+  const first = await index.search('example');
+  assert.deepEqual(first.results.map(r => r.id), ids.slice(0, 25));
+  assert.equal(postings().length, 0);
+  const second = await index.search('example', { cursor: first.cursor });
+  assert.deepEqual(second.results.map(r => r.id), ids.slice(25, 50));
+  assert.ok(postings().length > 0);
+  assert.deepEqual((await index.search('example', { order: 'oldest', limit: 60 })).results.map(r => r.id), ids.toReversed());
+
+  indexer.delete(['59', '40']);
+  indexer.publish();
+  const fresh = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+  assert.deepEqual((await fresh.search('example')).results.map(r => r.id), ids.filter(id => id !== 59 && id !== 40).slice(0, 25));
 });

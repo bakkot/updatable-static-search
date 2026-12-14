@@ -20,7 +20,7 @@
 
 import { ByteReader, decoder } from '../bytes.ts';
 import {
-  bigramTerm, bucketName, decodeDictBlock, decodePostings, decodeTsIndex, facetTerm, FORMAT,
+  bigramTerm, bucketName, decodeDictBlock, decodePostings, decodeTsIndex, facetTerm, FORMAT, INLINE_IDS,
   type DictEntry, type DocTuple, type FacetValues, type Manifest, type RecentSegment,
 } from '../format.ts';
 import { matches, parseQuery, resolveFacetValue, QueryError, type FacetFilter, type ParsedQuery } from '../query.ts';
@@ -290,22 +290,23 @@ export class SearchIndex {
   // ---- postings ----
 
   private makeList(seg: Seg, e: DictEntry, keyOf: (id: number) => number, newest: boolean): List {
-    let chunks: Chunk[];
-    if (e.chunks == null) {
-      const ids = e.ids.filter(id => !seg.dead.has(id));
+    const chunks: Chunk[] = [];
+    const ids = e.ids.filter(id => !seg.dead.has(id));
+    if (ids.length) {
       const keys = newest ? ids : ids.map(keyOf).reverse();
-      chunks = keys.length === 0 ? [] : [{ seg, hiKey: keys[0], loKey: keys[keys.length - 1], count: keys.length, ref: null, keys }];
-    } else {
-      chunks = e.chunks.map(c => ({
+      chunks.push({ seg, hiKey: keys[0], loKey: keys[keys.length - 1], count: keys.length, ref: null, keys });
+    }
+    for (const c of e.chunks ?? []) {
+      chunks.push({
         seg,
         hiKey: newest ? c.maxId : -c.minId,
         loKey: newest ? c.minId : -c.maxId,
         count: c.count,
         ref: c,
         keys: null,
-      }));
-      if (!newest) chunks.reverse();
+      });
     }
+    if (!newest) chunks.reverse();
     return { seg, chunks };
   }
 
@@ -530,12 +531,15 @@ export class SearchIndex {
     while (recentPos < recentMatches.length && recentMatches[recentPos].key >= hi) recentPos++;
     // segments can only contribute if every clause has postings in some segment
     const segPossible = clauses.every(c => c.lists.some(l => l.chunks.length > 0));
+    // One list per segment (or a union for prefixes and facets) can fill a page
+    // from its inline ids. If edits or verification leave gaps, keep walking.
+    const tryInline = newest && opts.cursor == null && limit <= INLINE_IDS && clauses.length === 1 && segBounds == null;
     let windowChunks = 1;
     let acceptRate = 1;
 
     while (results.length < limit && hi > loBound) {
       // no window: no indexed document matches below hi, so only the recent segment is left
-      const w = segPossible ? nextWindow(clauses, hi, loBound, windowChunks) : null;
+      const w = segPossible ? nextWindow(clauses, hi, loBound, windowChunks, tryInline) : null;
       const lo = w?.lo ?? -Infinity;
       let candidates: Candidate[] = [];
       if (w != null) {

@@ -8,7 +8,7 @@ import zlib from 'node:zlib';
 import { ByteWriter } from '../bytes.ts';
 import { tokenize } from '../tokenizer.ts';
 import {
-  bigramTerm, bucketName, encodeDictEntry, encodePostings, encodeTsIndex, facetTerm,
+  bigramTerm, bucketName, encodeDictEntry, encodePostings, encodeTsIndex, facetTerm, INLINE_IDS,
   type ChunkRef, type DictEntry, type DocTuple, type SegmentInfo,
 } from '../format.ts';
 
@@ -19,7 +19,7 @@ export interface SegmentOptions {
   tsGroupBits: number;
   /** Target size of a dictionary block, before compression. */
   dictBlockBytes: number;
-  /** Posting lists up to this many bytes are stored in the dictionary. */
+  /** Store entire lists up to this many bytes in the dictionary. The newest 25 ids always fit. */
   inlineBytes: number;
   /** Target size of a posting chunk. */
   chunkBytes: number;
@@ -144,11 +144,11 @@ export function writeSegment(root: string, docs: DocTuple[], opts: SegmentOption
     const all = new ByteWriter();
     encodePostings(all, ids);
     let entry: DictEntry;
-    if (all.length <= opts.inlineBytes) {
+    if (ids.length <= INLINE_IDS || all.length <= opts.inlineBytes) {
       entry = { term, df: ids.length, common: common.has(term), ids, chunks: null };
     } else {
       const chunks: ChunkRef[] = [];
-      let start = 0;
+      let start = INLINE_IDS;
       while (start < ids.length) {
         // grow the chunk until it reaches the target size
         let end = start + 1;
@@ -163,7 +163,7 @@ export function writeSegment(root: string, docs: DocTuple[], opts: SegmentOption
         chunks.push({ pack: packs, offset, length: pack.length - offset, count: end - start, maxId: ids[start], minId: ids[end - 1] });
         start = end;
       }
-      entry = { term, df: ids.length, common: common.has(term), ids: null, chunks };
+      entry = { term, df: ids.length, common: common.has(term), ids: ids.slice(0, INLINE_IDS), chunks };
     }
     if (dict.length === 0 || block.length >= opts.dictBlockBytes) {
       if (dict.length > 0) flushBlock();

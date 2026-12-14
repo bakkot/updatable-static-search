@@ -19,7 +19,7 @@ test('dictionary blocks round-trip, including surrogate pairs and both kinds of 
     { term: '\u0001author\u0001@x:y', df: 2, common: false, ids: [9, 3], chunks: null },
     { term: '\u0002of the', df: 1, common: false, ids: [5], chunks: null },
     { term: 'apple', df: 3, common: true, ids: [100, 50, 1], chunks: null },
-    { term: 'applesauce', df: 5000, common: true, ids: null, chunks: [
+    { term: 'applesauce', df: 5025, common: true, ids: Array.from({ length: 25 }, (_, i) => 100024 - i), chunks: [
       { pack: 0, offset: 0, length: 4000, count: 3000, maxId: 99999, minId: 50000 },
       { pack: 1, offset: 17, length: 3000, count: 2000, maxId: 49000, minId: 3 },
     ] },

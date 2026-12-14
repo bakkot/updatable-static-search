@@ -25,7 +25,8 @@
 
 import { ByteReader, ByteWriter } from './bytes.ts';
 
-export const FORMAT = 3;
+export const FORMAT = 4;
+export const INLINE_IDS = 25;
 
 export interface Manifest {
   format: number;
@@ -92,7 +93,7 @@ A dictionary block is a sequence of entries, sorted by term (in JS string order)
   shared prefix length with the previous term (UTF-16 code units), suffix (string)
   df * 4 + common * 2 + inline (common: this word's bigrams with other common words are indexed)
   inline: the postings, as in a posting chunk
-  otherwise: number of chunks, then for each chunk (newest first):
+  otherwise: the newest INLINE_IDS postings, then the number of remaining chunks, then for each chunk (newest first):
     pack number, offset and length within the (decompressed) pack, count,
     newest id (for the first chunk, absolute; otherwise the gap below the previous chunk's oldest id),
     newest id - oldest id
@@ -109,12 +110,14 @@ export interface ChunkRef {
   minId: number;
 }
 
-// A dictionary entry has its postings either inline (ids, newest first) or in chunks.
+// The newest ids are always inline. Chunks cover only the remaining ids.
 export type DictEntry = {
   term: string;
   df: number;
   common: boolean;
-} & ({ ids: number[]; chunks: null } | { ids: null; chunks: ChunkRef[] });
+  ids: number[];
+  chunks: ChunkRef[] | null;
+};
 
 export function encodePostings(w: ByteWriter, idsDesc: ArrayLike<number>, start = 0, end = idsDesc.length): void {
   w.varint(idsDesc[start]);
@@ -142,10 +145,9 @@ export function encodeDictEntry(w: ByteWriter, prev: string, e: DictEntry): void
   if (p > 0 && p < e.term.length && isLowSurrogate(e.term.charCodeAt(p))) p--;
   w.varint(p);
   w.string(e.term.slice(p));
-  w.varint(e.df * 4 + (e.common ? 2 : 0) + (e.ids != null ? 1 : 0));
-  if (e.chunks == null) {
-    encodePostings(w, e.ids);
-  } else {
+  w.varint(e.df * 4 + (e.common ? 2 : 0) + (e.chunks == null ? 1 : 0));
+  encodePostings(w, e.ids);
+  if (e.chunks != null) {
     const chunks = e.chunks;
     w.varint(chunks.length);
     let prevMin = 0;
@@ -178,6 +180,7 @@ export function decodeDictBlock(buf: Uint8Array): DictEntry[] {
     if (h % 2 === 1) {
       out.push({ term, df, common, ids: decodePostings(r, df), chunks: null });
     } else {
+      const ids = decodePostings(r, INLINE_IDS);
       const n = r.varint();
       const chunks: ChunkRef[] = [];
       let prevMin = 0;
@@ -191,7 +194,7 @@ export function decodeDictBlock(buf: Uint8Array): DictEntry[] {
         chunks.push({ pack, offset, length, count, maxId, minId });
         prevMin = minId;
       }
-      out.push({ term, df, common, ids: null, chunks });
+      out.push({ term, df, common, ids, chunks });
     }
     prev = term;
   }
