@@ -1,6 +1,6 @@
 {
   "name": "updatable-static-search",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Static full-text search for large, growing collections of short documents",
   "keywords": [
     "search",
