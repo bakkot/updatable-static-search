@@ -2,7 +2,7 @@
 
 Client-side search for large static sites with incremental updates, e.g. chatlogs. If you're fine rebuilding the whole index whenever something changes, you should probably use something like [Pagefind](https://pagefind.app/).
 
-Built for [matrix-archive-bot](https://github.com/bakkot/matrix-archive-bot). On an archive of 1.08 million chat messages, the published index is 83 MB on disk. A search downloads about 120 KB (7 KB of code, 25–45 KB to open the index, ~85 KB for the query itself; later searches ~60 KB). The first query takes 4 round trips and later ones 3, under half a second on a decent connection. An update pushes under 1 KB. (All figures are typical; unusual queries can take several times as much.)
+Built for [matrix-archive-bot](https://github.com/bakkot/matrix-archive-bot). On an archive of 1.08 million chat messages, the published index is 83 MB on disk. The first search downloads about 75 KB (7 KB of code, 12 KB to open the index and 56 KB for the query itself). Later searches in the same tab download about 40 KB each. That's typically 4 round trips for the first search and 2 for later ones, under half a second on a decent connection. A typical update pushes under 1 KB, though a merge can push several MB.
 
 Requires Node 24+ to build (it uses `node:sqlite` and `using`); the client runs in any modern browser (it uses `fetch` and `DecompressionStream`).
 
@@ -184,12 +184,12 @@ matrix-archive-bot originally used one SQLite FTS5 database per room, queried fr
 
 | | FTS5 + sql.js-httpvfs | updatable-static-search |
 |---|---|---|
-| Index size, all 35 rooms (1,266,755 messages) | 447.5 MB | 105.1 MB |
-| Median time, index already open | 1.75 s | 0.19 s |
-| Median rounds of requests, index already open | 38 | 3 |
-| Median time, empty cache | 3.30 s | 0.29 s |
-| Median download, empty cache | 1,652 KiB | 83 KiB |
-| Slowest query, empty cache | over 60 s | 0.56 s |
+| Index size, all 35 rooms (1,266,755 messages) | 447.5 MB | 104.5 MB |
+| Median time, index already open | 1.75 s | 0.12 s |
+| Median rounds of requests, index already open | 38 | 2 |
+| Median time, empty cache | 3.30 s | 0.22 s |
+| Median download, empty cache | 1,652 KiB | 57 KiB |
+| Slowest query, empty cache | over 60 s | 0.31 s |
 | Median Git thin pack (85 five-minute batches, excluding commit metadata) | 16,695 bytes | 764 bytes |
 
 ## Contributing
