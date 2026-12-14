@@ -38,7 +38,7 @@ for (const commonWords of [0, 5, 1000]) test(`search matches brute force through
   const out = path.join(dir, 'out');
   const indexer = new Indexer(path.join(dir, 'state.db'), out, {
     bucketBits: 3, tsGroupBits: 4, dictBlockBytes: 64, inlineBytes: 4, chunkBytes: 16, packBytes: 48,
-    recentMaxDocs: 40, recentMaxBytes: 1e9, mergeFactor: 3, commonWords, commonMinDf: 2,
+    recentMaxDocs: 40, activeMaxDocs: 100, recentMaxBytes: 1e9, mergeFactor: 3, commonWords, commonMinDf: 2,
   });
   const r = rng(42 + commonWords);
   for (const a of AUTHORS) indexer.setAliases('author', `@${a}:example.org`, [a]);
@@ -354,7 +354,7 @@ test('the client cache stays within its budget and forgets segments which are go
 test('segments are rewritten when mostly obsolete, or all of them on purge', async () => {
   const dir = tmpDir('purge');
   const out = path.join(dir, 'out');
-  const indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 10 });
+  const indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 10, activeMaxDocs: 20 });
   const docs: InputDoc[] = [];
   for (let i = 0; i < 40; i++) docs.push({ key: `k${i}`, ts: i, text: `doc${i} common` });
   indexer.upsert(docs);

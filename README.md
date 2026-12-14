@@ -170,7 +170,11 @@ The indexer keeps each current message and its segment in a local SQLite databas
 
 By default, once the recent segment reaches 1,000 documents or 128 KB, the indexer turns it into an indexed segment.
 
-Whenever four indexed segments of similar size accumulate, the indexer merges them into one (the threshold is customizable). That way, small segments get merged frequently and large ones rarely need rewriting. A merge drops obsolete copies. The indexer also rewrites an individual segment when more than a quarter of its documents are obsolete (`maxDeadFraction`). To remove obsolete copies immediately, use `publish({ purge: true })` and sync deletions.
+To keep the number of dictionaries small, the indexer merges each new small segment with the previous one until the combined segment reaches 250,000 documents (`activeMaxDocs`). The next small segment starts a fresh batch. A large initial import can go straight into a single large segment.
+
+Larger segments merge in groups of four (`mergeFactor`) within each size range. By default the first range covers 250,000 to just under 1 million documents, the next covers 1 million to just under 4 million, and so on.
+
+A merge drops obsolete copies. The indexer also rewrites an individual segment when more than a quarter of its documents are obsolete (`maxDeadFraction`). To remove obsolete copies immediately, use `publish({ purge: true })` and sync deletions.
 
 For details of the files on disk, see [the index format](src/format.ts).
 

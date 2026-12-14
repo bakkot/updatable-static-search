@@ -15,6 +15,7 @@ test('invalid indexer options are rejected at once, saving nothing', () => {
   for (const [opts, re] of [
     [{ mergeFactor: 1 }, /mergeFactor must be an integer from 2/],
     [{ mergeFactor: 2.5 }, /mergeFactor/],
+    [{ activeMaxDocs: 0 }, /activeMaxDocs/],
     [{ recentMaxDocs: NaN }, /recentMaxDocs/],
     [{ recentMaxDocs: 0 }, /recentMaxDocs/],
     [{ commonMinFraction: 2 }, /commonMinFraction/],
@@ -64,7 +65,7 @@ test('the output directory is a function of the state database', async () => {
   const dir = tmpDir('pure');
   const state = path.join(dir, 'state.db');
   const out = path.join(dir, 'out');
-  using ix = new Indexer(state, out, { recentMaxDocs: 5, mergeFactor: 2, maxDeadFraction: 0.5 });
+  using ix = new Indexer(state, out, { recentMaxDocs: 5, activeMaxDocs: 10, mergeFactor: 2, maxDeadFraction: 0.5 });
   let ts = 0;
   const words = ['apple', 'banana', 'cherry', 'date'];
   let maxVersions = 0;
@@ -187,4 +188,45 @@ test('a new segment identical to a recorded one replaces it', async () => {
   fs.rmSync(out, { recursive: true });
   ix.publish();
   assert.deepEqual(snapshot(out), before);
+});
+
+test('small flushes grow one active segment and larger segments merge in size tiers', () => {
+  const dir = tmpDir('tiers');
+  using ix = new Indexer(path.join(dir, 'state.db'), path.join(dir, 'out'), { recentMaxDocs: 2, activeMaxDocs: 6 });
+  let ts = 0;
+  const add = (n: number) => {
+    ix.upsert(Array.from({ length: n }, () => ({ key: String(ts), ts: ts++, text: 'message' })));
+    return ix.publish().manifest.segments.map(s => s.docs);
+  };
+  assert.deepEqual(add(2), [2]);
+  assert.deepEqual(add(2), [4]);
+  assert.deepEqual(add(2), [6]);
+  ix.delete(['0']); // a dead id doesn't reopen the first segment
+  assert.deepEqual(add(2), [6, 2]);
+  assert.deepEqual(add(5), [6, 7]);
+  assert.deepEqual(add(6), [6, 7, 6]);
+  assert.deepEqual(add(6), [24]); // four merged, dropping the deleted document
+  assert.deepEqual(add(6), [24, 6]);
+  assert.deepEqual(add(24), [24, 6, 24]);
+  assert.deepEqual(add(24), [24, 6, 24, 24]);
+  assert.deepEqual(add(24), [96, 6]);
+});
+
+test('a bulk import stays intact while subsequent small flushes merge', () => {
+  const dir = tmpDir('bulk');
+  using ix = new Indexer(path.join(dir, 'state.db'), path.join(dir, 'out'), {
+    recentMaxDocs: 1, activeMaxDocs: 4, mergeFactor: 3,
+  });
+  const add = (n: number) => {
+    ix.upsert(Array.from({ length: n }, () => ({ ts: 1, text: 'message' })));
+    return ix.publish().manifest.segments;
+  };
+  const [bulk] = add(100);
+  add(1);
+  assert.deepEqual(add(1).map(s => s.docs), [100, 2]);
+  assert.deepEqual(add(2).map(s => s.docs), [100, 4]);
+  assert.deepEqual(add(4).map(s => s.docs), [100, 4, 4]);
+  const segments = add(4);
+  assert.deepEqual(segments.map(s => s.docs), [100, 12]);
+  assert.deepEqual(segments[0], bulk);
 });

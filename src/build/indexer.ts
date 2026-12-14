@@ -10,7 +10,8 @@
 //   file, rewritten on every publish (cheap to push, since git delta-compresses it against the
 //   previous version), which the client indexes in memory.
 // - When the recent segment grows past a threshold, it is flushed to an immutable indexed segment.
-// - When `mergeFactor` indexed segments of similar size accumulate, they are merged into one.
+// - Keep one active segment below activeMaxDocs. Larger segments merge in groups of mergeFactor
+//   within each size tier.
 // - An edit or deletion of a document in an indexed segment adds its id to that segment's `dead`
 //   list in the manifest. The obsolete version is dropped when the segment is next rewritten: by a
 //   merge, when more than `maxDeadFraction` of it is obsolete, or on `publish({ purge: true })`.
@@ -506,9 +507,11 @@ export class Indexer {
       flushed = true;
     }
 
-    // Tier t holds segments with about recentMaxDocs * mergeFactor^t live documents. Each step drops
-    // a segment (an empty one, or mergeFactor >= 2 merged into one) or rewrites one so that it has no
-    // obsolete documents, so the loop ends.
+    // Tier 0 holds the active segment and any new small flush. Larger tiers start
+    // at activeMaxDocs, activeMaxDocs * mergeFactor, etc. Use the size on disk so
+    // deleting a few documents doesn't move a segment back into the active tier.
+    const { activeMaxDocs, mergeFactor } = this.opts;
+    const fanout = (tier: number) => tier === 0 ? 2 : mergeFactor;
     for (;;) {
       const segs = this.db.prepare('select path, docs from segs order by min_id').all() as { path: string; docs: number }[];
       const tiers = new Map<number, string[]>();
@@ -521,7 +524,8 @@ export class Indexer {
           break;
         }
         if (stale == null && n < docs && (opts.purge || (docs - n) / docs > this.opts.maxDeadFraction)) stale = p;
-        const tier = Math.max(0, Math.floor(Math.log(n / this.opts.recentMaxDocs) / Math.log(this.opts.mergeFactor) + 1e-9));
+        let tier = 0;
+        for (let lower = activeMaxDocs; lower <= docs; lower *= mergeFactor) tier++;
         if (!tiers.has(tier)) tiers.set(tier, []);
         tiers.get(tier)!.push(p);
       }
@@ -536,9 +540,9 @@ export class Indexer {
         rewritten++;
         continue;
       }
-      const full = [...tiers.entries()].sort((a, b) => a[0] - b[0]).find(([, list]) => list.length >= this.opts.mergeFactor);
+      const full = [...tiers.entries()].sort((a, b) => a[0] - b[0]).find(([tier, list]) => list.length >= fanout(tier));
       if (full == null) break;
-      const group = full[1].slice(0, this.opts.mergeFactor);
+      const group = full[1].slice(0, fanout(full[0]));
       const docs = this.loadDocs(`seg in (${group.map(() => '?').join(',')})`, ...group);
       for (const p of group) this.dropSegment(p);
       this.addSegment(docs);

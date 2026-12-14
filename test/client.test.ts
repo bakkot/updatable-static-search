@@ -118,7 +118,7 @@ test('a client refuses an index in another format, before reading anything else'
 test('date filters skip all files of segments outside the requested dates', async () => {
   const dir = tmpDir('date-filter');
   const out = path.join(dir, 'out');
-  using indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 2, inlineBytes: 0 });
+  using indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 2, activeMaxDocs: 2, inlineBytes: 0 });
   const day = 86400_000;
   // Separate upserts preserve arrival order, including the late arrival in the middle segment.
   for (const n of [0, 1, 3, 2, 4, 5, 6]) {
@@ -144,7 +144,7 @@ test('an indexed pair replaces both word lists only in segments that index it', 
   const dir = tmpDir('pairs');
   const out = path.join(dir, 'out');
   using indexer = new Indexer(path.join(dir, 'state.db'), out, {
-    recentMaxDocs: 4, commonWords: 2, inlineBytes: 1, packBytes: 1,
+    recentMaxDocs: 4, activeMaxDocs: 4, commonWords: 2, inlineBytes: 1, packBytes: 1,
   });
   // Only the pair fits inline in the first segment. In the second, neither word is common.
   for (const texts of [['red fox', ...Array(30).fill('fox red')], ['red fox', 'blue sky', 'blue sky', 'blue sky']]) {

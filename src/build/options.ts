@@ -7,7 +7,9 @@ export interface IndexerOptions extends SegmentOptions {
   recentMaxDocs: number;
   /** ... or this many bytes of JSON. */
   recentMaxBytes: number;
-  /** Merge this many indexed segments of similar size (at least 2). */
+  /** Merge smaller segments in pairs until the active segment reaches this many documents. */
+  activeMaxDocs: number;
+  /** Merge this many similarly sized segments at or above activeMaxDocs (at least 2). */
   mergeFactor: number;
   /** Rewrite a segment when more than this fraction of its documents are obsolete (edited or deleted). */
   maxDeadFraction: number;
@@ -17,6 +19,7 @@ export const DEFAULT_OPTIONS: IndexerOptions = {
   ...DEFAULT_SEGMENT_OPTIONS,
   recentMaxDocs: 1000,
   recentMaxBytes: 128 * 1024,
+  activeMaxDocs: 250_000,
   mergeFactor: 4,
   maxDeadFraction: 0.25,
 };
@@ -34,6 +37,7 @@ const RULES: Record<keyof IndexerOptions, [number, number, boolean]> = {
   commonMinFraction: [0, 1, false],
   recentMaxDocs: [1, Number.MAX_SAFE_INTEGER, true],
   recentMaxBytes: [1, Number.MAX_SAFE_INTEGER, true],
+  activeMaxDocs: [1, Number.MAX_SAFE_INTEGER, true],
   mergeFactor: [2, 1024, true],
   maxDeadFraction: [0, 1, false],
 };
