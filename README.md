@@ -57,7 +57,9 @@ Upserting a document whose key already exists replaces that document, or does no
 
 ### Publishing
 
-The first time you `.publish()` (or if the output directory has been deleted) it will write the whole index to the output directory. Subsequent calls will do nothing if there have been no changes; with changes, a few small files are rewritten and sometimes segment directories under `seg/` are added or removed. To deploy, sync the whole directory, deletions included (e.g. commit with `git add -A` and push). If the upload isn't atomic, upload `manifest.json` last. Files under `seg/` never change (although they may be deleted), so they can be cached indefinitely.
+The first time you `.publish()` (or if the output directory has been deleted) it will write the whole index to the output directory. Subsequent calls will do nothing if there have been no changes; with changes, a few small files are rewritten and sometimes directories under `seg/` are added or removed. To deploy, sync the whole directory, deletions included (e.g. commit with `git add -A` and push). If the upload isn't atomic, upload `manifest.json` last. Files under `seg/` never change (although they may be deleted), so they can be cached indefinitely.
+
+The browser appends `?v=<version>` to requests for `recent.json` and the facet files so each version gets a distinct URL in the browser cache. Your host must serve the file at the requested path even with the query string attached.
 
 `.publish()` may remove anything else in the output directory, so don't put your own stuff there.
 
@@ -102,47 +104,75 @@ To pick up updates in a long-lived tab, call `await index.reload()`. If you chan
 
 ## Design
 
-### Published layout
+The browser does all the searching. The server just serves files. The indexer gives each message a numeric **id**. For each word, it builds a list of the ids of messages containing that word. The browser can use these lists to search a million messages without downloading them all.
+
+A new message could change dozens of those lists. To keep updates small, the indexer collects messages in batches called **segments**: one small **recent segment** of the most recent messages, plus **indexed segments** for older batches, with per-segment word lists.
+
+### How the browser finds a page of results
+
+Suppose we want the three newest messages containing both `array` and `prototype`. Here's a worked example with an empty cache.
+
+```js
+const index = await SearchIndex.open('./search/');
+const page = await index.search('array prototype', { limit: 3 });
+```
+
+**1. Find the segments.** The browser requests the **manifest** (`manifest.json`). Suppose it lists three indexed segments (we'll call their directories `A`, `B` and `C`) and a recent segment. The browser starts downloading `recent.json`, which contains the messages in the recent segment.
+
+**2. Decide which dictionary files to fetch.** Each indexed segment has a **dictionary** with an entry for every distinct word in its messages. The dictionary is split alphabetically across small files. The manifest gives the boundaries between them. The browser searches A, B and C in parallel. Let's follow A. Suppose the manifest gives these starting points for A's dictionary files, numbered from zero.
 
 ```
-manifest.json          lists the segments, the recent segment's and facet files' versions
-recent.json            the recent segment: the newest documents, and new versions of edited ones
-                         however old, unindexed
-facets/author.json     facet values and their aliases
-seg/<hash>/            an immutable indexed segment:
-  t<n>.bin               dictionary blocks
-  p<n>.bin               posting packs
-  d<bucket>.bin          document store: ids id>>6 == bucket (64 ids per bucket by default)
-  ts.bin                 timestamp range of each group of 1024 ids (by default)
+""  ap  b  d  g  j  m  o  pr  s
 ```
 
-All `.bin` files are deflate-compressed.
+In A, `array` falls between `ap` and `b`, so the browser requests `A/t1.bin`. Likewise, `prototype` falls between `pr` and `s`, so it requests `A/t8.bin`. The browser can request both files at once.
 
-**Dictionary.** Each segment's terms, sorted and front-coded, in ~8 KB blocks. The manifest records where each block starts, so looking up a term takes one fetch per segment, and all lookups happen in parallel. An entry holds the term's document count and either its postings, if they're small (as most are), or a list of posting chunks with their id ranges.
+**3. Use the dictionary entries to decide which lists to fetch.** `A/t1.bin` has an entry for each word in its range telling us about the messages within this segment containing that word. Short lists of message ids fit in the entry itself. Longer lists are split int **chunks** and stored in separate files, and the entry gives the location and id range of each chunk.
 
-**Postings.** Document ids, newest first, as varint gaps, in ~8 KB chunks. Chunks of several terms are packed into ~16 KB files. Facet values (`author:…`) are terms too.
+Suppose the entry for `prototype` in `A/t8.bin` lists just three ids, 38,000, 37,500 and 37,000. These are the only messages in A that contain `prototype`. To find the matches in A, the browser needs to check which of these three messages also contain `array`.
 
-**Pairs of common words.** Each segment also indexes every adjacent pair of its most common words (up to 2000 of them) as a term. Without this, a rare phrase made of common words, like `"spec the"`, could only be found by reading every document containing both words. With it, the client looks up the pair directly. This adds about 30% to the index.
+Suppose further that the entry for `array` in `A/t1.bin` says its list is split into two chunks, where the chunk in `A/p0.bin` lists the ids of messages between 20,000 and 39,999 that contain `array` and the chunk in `A/p1.bin` does the same for ids 0–19,999.
 
-**Document store.** Each segment's documents (text, timestamp, facets and payload), 64 to a file, grouped by id, so the client can tell from an id which file holds it.
+All three ids from the `prototype` list fall in the first range, so the browser only needs to fetch `A/p0.bin`.
 
-### Evaluating a query
+**4. Decide which messages to fetch.** Suppose the browser finds 38,000 and 37,000 on the `array` list in `A/p0.bin`, but not 37,500. We already know all three messages contain `prototype`, so 38,000 and 37,000 are the two matches in A.
 
-1. Look up every term in every segment's dictionary, all in parallel, along with anything else needed (the recent segment, a facet's values, timestamp indexes for date filters).
-2. Walk through the matching ids in result order, a window at a time. Each window is bounded by postings of the rarest term, so its candidates are known exactly; other terms' postings are fetched only where they could contain a candidate. Windows grow as the search goes on.
-3. Check candidates against the stored documents, in order, until the page is full. This is where phrases and dates are checked exactly.
+Suppose the same process finds one match in B (55,000) and none in C. Scanning `recent.json` turns up one more match (70,000). The browser puts all four matches in order, newest first, and only needs the first three for this page.
 
-Typically, once the manifest is loaded, that's three round trips: dictionary, postings (none for rare terms, whose postings are in the dictionary) and documents.
+Each indexed segment stores the messages themselves in files alongside its dictionary and lists of ids. For example, the browser found id 38,000 on both lists in A, so it fetches the message from A. Messages are packed into larger files; it derives the filename of the file containing a given message from the message id and the number of ids per file given in the manifest.
 
-### Updates
+| Id, newest first | What the browser does |
+|---|---|
+| 70,000 | Use the message already in `recent.json`. |
+| 55,000 | Fetch `B/dnv.bin` to get the message. |
+| 38,000 | Fetch `A/dgh.bin` to get the message. |
+| 37,000 | Leave it for the next page. |
 
-Updates work like a log-structured merge tree:
+The browser fetches the two files in parallel and checks the messages against the full query. (In this case no further checks are needed, but for queries such as phrases it needs needs to do more filtering.) Both pass, so it returns the first three messages with 38,000 as the cursor. Asking for the next page resumes below 38,000 and fetches `A/dg2.bin` for message 37,000.
 
-- New documents, and new versions of edited ones, go into the **recent segment**, `recent.json`: unindexed, one document per line, and rewritten on every publish. Keeping the same path lets Git compress each version against the previous one.
-- When the recent segment reaches 1000 documents or 128 KB, it becomes an indexed segment, and when 4 segments of similar size build up they're merged into one. So the big segments holding old documents are rarely rewritten.
-- Editing or deleting a document in an indexed segment adds its id to that segment's list of obsolete ids in the manifest, which the client skips. A segment is rewritten when merged, when more than a quarter of it is obsolete (`maxDeadFraction`), or on purge if it contains obsolete documents.
+In this example, the first page took **12 requests** and transferred **about 89 KB**, using illustrative compressed sizes. After fetching the manifest (1 KB), the browser made 11 more requests in three rounds. It fetched six dictionary files (42 KB total) in parallel with `recent.json` (14 KB), then two files containing chunks of the lists (26 KB total), then two files containing the messages themselves (6 KB total).
 
-The state database holds every document and records which segment each one is in.
+### Searching for phrases
+
+Lots of messages might contain both `spec` and `the`, but very few contain the phrase `"spec the"`. The lists for the individual words don't tell us whether the words appear next to each other in that order. Downloading every message containing both words to check would be expensive.
+
+An ordered pair of adjacent words is called a **bigram**. Each indexed segment picks up to 2,000 of its most common words and builds a list of message ids for each bigram it encounters where both words are in that set. The browser can then look up `spec the` directly. This adds about 30% to the index.
+
+### Edits and deletions
+
+Suppose someone edits message 38,000 to remove the word `array`. The files in A never change, so the browser will still find 38,000 on both lists.
+
+On the next publish, the indexer marks 38,000 as obsolete in A's entry in the manifest. The browser skips that copy. The edited message goes into the recent segment with the same id, so it keeps its place in result order for queries it still matches. Deleting an indexed message works the same way, except there's no new copy.
+
+### Publishing and merging segments
+
+The indexer keeps each current message and its segment in a local SQLite database. Publishing a new message typically changes just `recent.json` and `manifest.json`. Keeping `recent.json` at a fixed path with one message per line lets Git compress each version against the previous one.
+
+By default, once the recent segment reaches 1,000 documents or 128 KB, the indexer turns it into an indexed segment.
+
+Whenever four indexed segments of similar size accumulate, the indexer merges them into one (the threshold is customizable). That way, small segments get merged frequently and large ones rarely need rewriting. A merge drops obsolete copies. The indexer also rewrites an individual segment when more than a quarter of its documents are obsolete (`maxDeadFraction`). To remove obsolete copies immediately, use `publish({ purge: true })` and sync deletions.
+
+For details of the files on disk, see [the index format](src/format.ts).
 
 ## Comparison to FTS5 + sql.js-httpvfs
 
