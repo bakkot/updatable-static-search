@@ -7,7 +7,7 @@ import {
 } from '../src/client/plan.ts';
 import type { DocTuple } from '../src/format.ts';
 
-const seg: Seg = { info: { path: 'seg/x', docs: 0, minId: 0, maxId: 0, dict: [''], dead: [] }, dead: new Set() };
+const seg: Seg = { info: { path: 'seg/x', docs: 0, minId: 0, maxId: 0, minTs: 0, maxTs: 0, dict: [''], dead: [] }, dead: new Set() };
 
 // a list of loaded chunks from keys (descending), split into chunks of the given sizes
 function list(keys: number[], sizes: number[]): ClauseLists['lists'][number] {

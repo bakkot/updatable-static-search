@@ -84,6 +84,8 @@ interface SegRow {
   docs: number;
   min_id: number;
   max_id: number;
+  min_ts: number;
+  max_ts: number;
   dict: string;
   opts: string;
 }
@@ -179,7 +181,7 @@ export class Indexer {
         create table if not exists versions (id integer, hash text, ts integer not null, doc text not null, primary key (id, hash)) without rowid;
         -- opts: the segment options it was written with
         create table if not exists segs (
-          path text primary key, docs integer, min_id integer, max_id integer, dict text, opts text not null
+          path text primary key, docs integer, min_id integer, max_id integer, min_ts integer, max_ts integer, dict text, opts text not null
         );
         -- the version of each document in each segment, live or not
         create table if not exists members (seg text, id integer, hash text not null, primary key (seg, id)) without rowid;
@@ -406,8 +408,8 @@ export class Indexer {
     // old segment has been replaced by an identical version. Then the old records go, and the
     // files stay.
     if (this.db.prepare('select 1 from segs where path = ?').get(info.path) != null) this.dropSegment(info.path);
-    this.db.prepare('insert into segs (path, docs, min_id, max_id, dict, opts) values (?, ?, ?, ?, ?, ?)')
-      .run(info.path, info.docs, info.minId, info.maxId, JSON.stringify(info.dict), JSON.stringify(opts));
+    this.db.prepare('insert into segs (path, docs, min_id, max_id, min_ts, max_ts, dict, opts) values (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(info.path, info.docs, info.minId, info.maxId, info.minTs, info.maxTs, JSON.stringify(info.dict), JSON.stringify(opts));
     const member = this.db.prepare('insert into members (seg, id, hash) values (?, ?, ?)');
     const live = this.db.prepare('update docs set seg = ? where id = ?');
     for (const d of docs) {
@@ -594,9 +596,12 @@ export class Indexer {
 
   private segmentInfos(): SegmentInfo[] {
     const segments: SegmentInfo[] = [];
-    for (const row of this.db.prepare('select path, docs, min_id, max_id, dict from segs order by min_id').all() as unknown as SegRow[]) {
+    for (const row of this.db.prepare('select path, docs, min_id, max_id, min_ts, max_ts, dict from segs order by min_id').all() as unknown as SegRow[]) {
       const dead = (this.stmts.deadIds.all(row.path) as { id: number }[]).map(r => Number(r.id));
-      segments.push({ path: row.path, docs: Number(row.docs), minId: Number(row.min_id), maxId: Number(row.max_id), dict: JSON.parse(row.dict), dead });
+      segments.push({
+        path: row.path, docs: Number(row.docs), minId: Number(row.min_id), maxId: Number(row.max_id),
+        minTs: Number(row.min_ts), maxTs: Number(row.max_ts), dict: JSON.parse(row.dict), dead,
+      });
     }
     return segments;
   }

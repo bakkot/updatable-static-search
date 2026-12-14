@@ -25,7 +25,7 @@
 
 import { ByteReader, ByteWriter } from './bytes.ts';
 
-export const FORMAT = 2;
+export const FORMAT = 3;
 
 export interface Manifest {
   format: number;
@@ -54,6 +54,9 @@ export interface SegmentInfo {
   docs: number;
   minId: number;
   maxId: number;
+  // Inclusive bounds over all documents in the segment, including obsolete versions.
+  minTs: number;
+  maxTs: number;
   // a separator for each dictionary block: greater than every term in earlier blocks, and no greater
   // than any term in it or later ones
   dict: string[];

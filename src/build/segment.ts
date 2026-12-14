@@ -39,7 +39,7 @@ export const DEFAULT_SEGMENT_OPTIONS: SegmentOptions = {
   bucketBits: 6,
   tsGroupBits: 10,
   dictBlockBytes: 8 * 1024,
-  inlineBytes: 48,
+  inlineBytes: 1024,
   chunkBytes: 8 * 1024,
   packBytes: 16 * 1024,
   commonWords: 2000,
@@ -76,6 +76,8 @@ export function writeSegment(root: string, docs: DocTuple[], opts: SegmentOption
 
   // the document store, and timestamp ranges per group
   const buckets = new Map<number, DocTuple[]>();
+  let minTs = Infinity;
+  let maxTs = -Infinity;
   const groups = new Map<number, [number, number]>();
   for (let i = 0; i < docs.length; i++) {
     if (i > 0 && docs[i][0] <= docs[i - 1][0]) throw new Error('segment documents must be sorted by id');
@@ -83,6 +85,8 @@ export function writeSegment(root: string, docs: DocTuple[], opts: SegmentOption
     let list = buckets.get(b);
     if (list == null) buckets.set(b, (list = []));
     list.push(docs[i]);
+    minTs = Math.min(minTs, docs[i][1]);
+    maxTs = Math.max(maxTs, docs[i][1]);
     const g = Math.floor(docs[i][0] / 2 ** opts.tsGroupBits);
     const range = groups.get(g);
     if (range == null) groups.set(g, [docs[i][1], docs[i][1]]);
@@ -186,7 +190,7 @@ export function writeSegment(root: string, docs: DocTuple[], opts: SegmentOption
     for (const n of names) fs.writeFileSync(path.join(tmp, n), compress(files.get(n)!));
     fs.renameSync(tmp, dir);
   }
-  return { path: rel, docs: docs.length, minId: docs[0][0], maxId: docs[docs.length - 1][0], dict };
+  return { path: rel, docs: docs.length, minId: docs[0][0], maxId: docs[docs.length - 1][0], minTs, maxTs, dict };
 }
 
 // the shortest prefix of `term` which is greater than `prev`

@@ -329,13 +329,13 @@ export class SearchIndex {
 
   // ---- evaluation ----
 
-  // Each clause's posting lists, in every segment: a word, a prefix, a facet filter (once its values
+  // Each clause's posting lists, in each eligible segment: a word, a prefix, a facet filter (once its values
   // are resolved), or an adjacent pair of words in a phrase.
   private clauseLists(
+    segs: Seg[],
     q: ParsedQuery, keyOf: (id: number) => number, newest: boolean,
     facetValues: Map<FacetFilter, Set<string>>, resolving: Promise<unknown>, signal: AbortSignal | undefined,
   ): Promise<ClauseLists>[] {
-    const segs = this.segs;
     const listsFor = async (terms: string[], prefix: boolean): Promise<ClauseLists> => {
       const lists: List[] = [];
       await Promise.all(segs.map(async seg => {
@@ -383,13 +383,13 @@ export class SearchIndex {
 
   // The range of ids each segment may have within the date filters, from its timestamp index (null
   // for a segment with none); null if the query has no date filter.
-  private async dateBounds(q: ParsedQuery): Promise<Map<Seg, [number, number] | null> | null> {
+  private async dateBounds(segs: Seg[], q: ParsedQuery): Promise<Map<Seg, [number, number] | null> | null> {
     if (q.after == null && q.before == null) return null;
     const after = q.after ?? -Infinity;
     const before = q.before ?? Infinity;
     const bits = this.manifest.tsGroupBits;
     const bounds = new Map<Seg, [number, number] | null>();
-    await Promise.all(this.segs.map(async seg => {
+    await Promise.all(segs.map(async seg => {
       const index = await this.file(`${seg.info.path}/ts.bin`, PARSED_SIZE_FACTOR, decodeTsIndex);
       let min = Infinity;
       let max = -Infinity;
@@ -458,13 +458,17 @@ export class SearchIndex {
     const keyOf = (id: number) => (newest ? id : -id);
     const stats: SearchStats = { requests: 0, bytes: 0, ms: 0, candidatesChecked: 0, candidatesRejected: 0, manifestReloads: 0 };
 
+    // Exclude whole segments before fetching either dictionaries or timestamp indexes.
+    const segs = q.after == null && q.before == null ? this.segs : this.segs.filter(({ info }) =>
+      info.maxTs >= (q.after ?? -Infinity) && info.minTs < (q.before ?? Infinity));
+
     // everything which doesn't depend on postings, in parallel
     const facetValues = new Map<FacetFilter, Set<string>>();
     const resolving = Promise.all(q.facets.map(async f => {
       facetValues.set(f, new Set(resolveFacetValue(await this.facetValues(f.facet), f.value)));
     }));
     const [clauses, recentDocs, segBounds] = await Promise.all([
-      Promise.all(this.clauseLists(q, keyOf, newest, facetValues, resolving, signal)), this.recent, this.dateBounds(q), resolving,
+      Promise.all(this.clauseLists(segs, q, keyOf, newest, facetValues, resolving, signal)), this.recent, this.dateBounds(segs, q), resolving,
     ]);
     signal?.throwIfAborted();
 

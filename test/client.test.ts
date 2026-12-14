@@ -106,11 +106,36 @@ test('a client refuses an index in another format, before reading anything else'
   const inner = fsFetch(out);
   await assert.rejects(
     SearchIndex.open('mem:/', { fetch: (url, init) => (requested.push(url), inner(url, init)) }),
-    /format 99, but this client reads format 2/,
+    /format 99, but this client reads format 3/,
   );
   assert.deepEqual(requested, ['mem:/manifest.json']);
   // a client already open keeps working with what it has
   await assert.rejects(index.reload(), /format 99/);
-  assert.equal(index.manifest.format, 2);
+  assert.equal(index.manifest.format, 3);
   assert.equal((await index.search('word3')).results.length, 15);
+});
+
+test('date filters skip all files of segments outside the requested dates', async () => {
+  const dir = tmpDir('date-filter');
+  const out = path.join(dir, 'out');
+  using indexer = new Indexer(path.join(dir, 'state.db'), out, { recentMaxDocs: 2, inlineBytes: 0 });
+  const day = 86400_000;
+  // Separate upserts preserve arrival order, including the late arrival in the middle segment.
+  for (const n of [0, 1, 3, 2, 4, 5, 6]) {
+    indexer.upsert([{ ts: n * day, text: 'common word', facets: { author: 'alice' } }]);
+    indexer.publish();
+  }
+  const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+  const [, middle] = index.manifest.segments;
+  assert.deepEqual([middle.minTs, middle.maxTs], [2 * day, 3 * day]);
+  const page = await index.search('"common word" author:alice after:1970-01-04 before:1970-01-05');
+  assert.deepEqual(page.results.map(r => r.ts), [3 * day]);
+  const files = index.fetcher.log.map(r => r.path).filter(p => p.startsWith('seg/'));
+  assert.ok(files.includes(middle.path + '/ts.bin'));
+  assert.ok(files.every(p => p.startsWith(middle.path + '/')), files.join(', '));
+
+  // The recent segment still contributes when every indexed segment is out of range.
+  const recent = await index.search('common during:1970-01-07');
+  assert.deepEqual(recent.results.map(r => r.ts), [6 * day]);
+  assert.equal(recent.stats.requests, 0);
 });
