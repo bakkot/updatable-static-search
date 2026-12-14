@@ -139,3 +139,22 @@ test('date filters skip all files of segments outside the requested dates', asyn
   assert.deepEqual(recent.results.map(r => r.ts), [6 * day]);
   assert.equal(recent.stats.requests, 0);
 });
+
+test('an indexed pair replaces both word lists only in segments that index it', async () => {
+  const dir = tmpDir('pairs');
+  const out = path.join(dir, 'out');
+  using indexer = new Indexer(path.join(dir, 'state.db'), out, {
+    recentMaxDocs: 4, commonWords: 2, inlineBytes: 1, packBytes: 1,
+  });
+  // Only the pair fits inline in the first segment. In the second, neither word is common.
+  for (const texts of [['red fox', 'fox red', 'red', 'fox'], ['red fox', 'blue sky', 'blue sky', 'blue sky']]) {
+    indexer.upsert(texts.map(text => ({ text, ts: 1 })));
+    indexer.publish();
+  }
+  const index = await SearchIndex.open('mem:/', { fetch: fsFetch(out) });
+  const [first] = index.manifest.segments;
+  const page = await index.search('"red fox" red');
+  assert.deepEqual(page.results.map(r => r.id), [4, 0]);
+  assert.ok(!index.requestLog().some(r => r.path.startsWith(first.path + '/p')));
+  assert.deepEqual((await index.search('"red red"')).results, []);
+});

@@ -8,7 +8,7 @@
 //    "lead" clause (the one with fewest remaining postings): its candidates are exactly known. Chunks
 //    of the other clauses are fetched only if they can contain a candidate; those that will very
 //    likely be needed are fetched speculatively alongside the lead's chunks, saving a round trip.
-//    Phrases add a clause per adjacent pair of words: bigrams of common words are indexed, so a rare
+//    Indexed pairs in phrases replace their individual words, so a rare
 //    phrase of common words ("spec the") doesn't mean checking every document with both words.
 // 3. Check surviving candidates against the document store, in order, until the page is full. The
 //    store is authoritative: this is where phrases, date ranges and (for safety) every other part of
@@ -329,13 +329,54 @@ export class SearchIndex {
 
   // ---- evaluation ----
 
-  // Each clause's posting lists, in each eligible segment: a word, a prefix, a facet filter (once its values
-  // are resolved), or an adjacent pair of words in a phrase.
-  private clauseLists(
+  // Each segment chooses its own common words. Where a phrase's bigram is indexed,
+  // it implies both individual words, even when the query also asks for them separately.
+  private async wordLists(segs: Seg[], q: ParsedQuery, keyOf: (id: number) => number, newest: boolean): Promise<ClauseLists[]> {
+    const words = q.clauses.filter(c => !c.prefix).map(c => c.token);
+    if (!words.length) return [];
+    const pairs = new Map<string, [string, string]>();
+    for (const { tokens, prefixLast } of q.phrases) {
+      const end = tokens.length - (prefixLast ? 1 : 0);
+      for (let i = 1; i < end; i++) {
+        const a = tokens[i - 1], b = tokens[i];
+        pairs.set(bigramTerm(a, b), [a, b]);
+      }
+    }
+    const terms = [...words, ...pairs.keys()];
+    const perSegment = await Promise.all(segs.map(async seg => {
+      const entries = new Map<string, DictEntry>();
+      await Promise.all(terms.map(async term => {
+        const [entry] = await this.lookup(seg, term, false);
+        if (entry) entries.set(term, entry);
+      }));
+      if (words.some(w => !entries.has(w))) return [];
+      const required = new Set(words);
+      for (const [pair, [a, b]] of pairs) {
+        if (!entries.get(a)!.common || !entries.get(b)!.common) continue;
+        if (!entries.has(pair)) return []; // both common, but never adjacent
+        required.delete(a);
+        required.delete(b);
+        required.add(pair);
+      }
+      return [...required].map(t => entries.get(t)!)
+        .sort((a, b) => a.df - b.df)
+        .map(e => this.makeList(seg, e, keyOf, newest));
+    }));
+
+    // Each live id belongs to just one segment. Intersecting the first list of each
+    // segment with the second, etc., therefore works even when they represent different
+    // terms. Repeat the shortest list for segments needing fewer conditions.
+    const matching = perSegment.filter(lists => lists.length);
+    // Keep one empty clause if no segment matched, so a prefix or facet can't match alone.
+    const count = matching.reduce((n, lists) => Math.max(n, lists.length), 1);
+    return Array.from({ length: count }, (_, i) => ({ lists: matching.map(lists => lists[i] ?? lists[0]) }));
+  }
+
+  private async clauseLists(
     segs: Seg[],
     q: ParsedQuery, keyOf: (id: number) => number, newest: boolean,
     facetValues: Map<FacetFilter, Set<string>>, resolving: Promise<unknown>, signal: AbortSignal | undefined,
-  ): Promise<ClauseLists>[] {
+  ): Promise<ClauseLists[]> {
     const listsFor = async (terms: string[], prefix: boolean): Promise<ClauseLists> => {
       const lists: List[] = [];
       await Promise.all(segs.map(async seg => {
@@ -345,40 +386,16 @@ export class SearchIndex {
       }));
       return { lists };
     };
-    const out: Promise<ClauseLists>[] = [
-      ...q.clauses.map(c => listsFor([c.token], c.prefix)),
+    const [words, ...other] = await Promise.all([
+      this.wordLists(segs, q, keyOf, newest),
+      ...q.clauses.filter(c => c.prefix).map(c => listsFor([c.token], true)),
       ...q.facets.map(async f => {
         await resolving;
         signal?.throwIfAborted();
         return listsFor([...facetValues.get(f)!].map(v => facetTerm(f.facet, v)), false);
       }),
-    ];
-    // adjacent pairs in phrases: in segments where both words are common, the pair's bigram postings
-    // are exact; elsewhere, fall back to the rarer word's (which the word's own clause requires anyway)
-    const pairs = new Set<string>();
-    for (const p of q.phrases) {
-      for (let j = 0; j + 1 < p.tokens.length; j++) {
-        if (p.prefixLast && j + 1 === p.tokens.length - 1) continue;
-        pairs.add(JSON.stringify([p.tokens[j], p.tokens[j + 1]]));
-      }
-    }
-    for (const pair of pairs) {
-      const [a, b] = JSON.parse(pair) as [string, string];
-      out.push((async () => {
-        const lists: List[] = [];
-        await Promise.all(segs.map(async seg => {
-          const [ea, eb, ebi] = await Promise.all([this.lookup(seg, a, false), this.lookup(seg, b, false), this.lookup(seg, bigramTerm(a, b), false)]);
-          if (ea.length === 0 || eb.length === 0) return;
-          if (ea[0].common && eb[0].common) {
-            if (ebi.length > 0) lists.push(this.makeList(seg, ebi[0], keyOf, newest));
-          } else {
-            lists.push(this.makeList(seg, ea[0].df <= eb[0].df ? ea[0] : eb[0], keyOf, newest));
-          }
-        }));
-        return { lists };
-      })());
-    }
-    return out;
+    ]);
+    return [...words, ...other];
   }
 
   // The range of ids each segment may have within the date filters, from its timestamp index (null
@@ -468,7 +485,7 @@ export class SearchIndex {
       facetValues.set(f, new Set(resolveFacetValue(await this.facetValues(f.facet), f.value)));
     }));
     const [clauses, recentDocs, segBounds] = await Promise.all([
-      Promise.all(this.clauseLists(segs, q, keyOf, newest, facetValues, resolving, signal)), this.recent, this.dateBounds(segs, q), resolving,
+      this.clauseLists(segs, q, keyOf, newest, facetValues, resolving, signal), this.recent, this.dateBounds(segs, q), resolving,
     ]);
     signal?.throwIfAborted();
 
